@@ -1,12 +1,22 @@
-"""Scoring engine for phishing email analysis.
+"""Real phishing email analysis engine.
 
-Implements ~30 rule-based indicators across 4 categories:
-- Critical (25 pts each): executable attachment, IP-based URL, SPF+DKIM+DMARC all missing
-- High (15 pts each): domain mismatch, lookalike domain, urgency + threat combo
-- Medium (8 pts each): shortened URL, hidden text, excessive links (>10)
-- Low (3 pts each): single urgency keyword, HTML-heavy, no DMARC
+Runs ~30 rule-based indicators across four categories and returns an
+email-specific score (0-100) plus per-indicator evidence extracted from
+the specific email being analyzed.
 
-Max score caps at 100. Each hit shows its category.
+Categories / weights:
+  Critical (25 pts): executable attachment, IP-based URL, SPF+DKIM+DMARC all missing/fail
+  High      (15 pts): From/Reply-To/Return-Path mismatch, lookalike domain,
+                        urgency+threat combo, display-name spoofing
+  Medium    ( 8 pts): shortened URL, suspicious TLD, credential-harvesting path,
+                        excessive links (>10), executable in archive name,
+                        iframe, double-extension attachment
+  Low       ( 3 pts): single urgency keyword, threat keyword, no DMARC,
+                        mismatched greeting, missing From, missing Reply-To,
+                        HTML-heavy, excessive exclamation marks
+
+Max score caps at 100. Only triggered indicators are returned with exact
+evidence (domains, headers, URLs).
 """
 
 import re
@@ -14,525 +24,649 @@ import os
 from urllib.parse import urlparse
 from typing import Optional, Dict, Any, List
 
-from parser import parse_email_input
+from parser import parse_email_input, _extract_anchors
 
 
-# ── Core utilities ────────────────────────────────────────────────
+# ── Core utilities ──────────────────────────────────────────────────
 
 def _domain_from_email(addr: str) -> str:
-    """Extract domain from an email address string like 'Name <user@domain.com>'."""
-    # Extract domain part after @
-    if "@" in addr:
-        domain = addr.rsplit("@", 1)[-1]
-        # Clean up any trailing > or whitespace
-        domain = domain.strip().rstrip(">")
-        return domain
-    return ""
+    """Extract domain from 'Name <user@domain.com>' or 'user@domain.com'."""
+    if not addr:
+        return ""
+    m = re.search(r"@([^\s>]+)", addr)
+    if not m:
+        return ""
+    domain = m.group(1).strip().rstrip(">").rstrip(")")
+    return domain.lower()
 
 
 def _is_ip_address(host: str) -> bool:
-    """Check if a host string is an IP address (IPv4 or IPv6)."""
-    # IPv4
-    ipv4_pattern = re.compile(r"^(\d{1,3}\.){3}\d{1,3}$")
-    # IPv6 (simplified - contains colons and hex)
-    if ipv4_pattern.match(host):
+    host = host.strip().strip("[]")
+    if re.match(r"^(\d{1,3}\.){3}\d{1,3}$", host):
         return True
     if ":" in host:
         return True
     return False
 
 
-def _tld_parts(domain: str) -> tuple:
-    """Extract domain parts using tldextract logic (no external deps)."""
-    # Simple extraction: split by dots, get last 2-3 parts
+def _tld(domain: str) -> str:
     parts = domain.split(".")
-    if len(parts) >= 2:
-        return tuple(parts[-2:])
-    return (parts[0],) if parts else ()
+    return parts[-1].lower() if parts else ""
 
 
-def _is_lookalike(sender_domain: str, known_brands: list = None) -> bool:
-    """Check if sender domain looks like a known brand (simple heuristic)."""
-    if known_brands is None:
-        known_brands = ["google", "microsoft", "apple", "amazon", "paypal", "facebook"]
-    sender_lower = sender_domain.lower()
-    # Check for lookalike patterns: common typo domains
-    # These are domains that look like legitimate brands but have typos/swaps
-    lookalike_patterns = [
-        ('google', ['goog1e', 'g00gle', 'googl3', 'go0gle']),
-        ('microsoft', ['micros0ft', 'micr0soft', 'm1crosoft']),
-        ('apple', ['app1e', 'app1e', 'appl3']),
-        ('amazon', ['amaz0n', 'amazon1']),
-        ('paypal', ['paypa1', 'paypa1']),
-        ('facebook', ['faceb00k', 'facebok']),
-    ]
+def _sld(domain: str) -> str:
+    """Second-level domain (e.g. 'google' from 'google.com')."""
+    parts = domain.split(".")
+    return parts[-2].lower() if len(parts) >= 2 else domain.lower()
 
-    for brand, patterns in lookalike_patterns:
-        # Check if any typo pattern appears in the domain
-        for pattern in patterns:
-            if pattern in sender_lower:
-                return True
 
-    # Also check if the base brand name is in the domain
-    # but the domain itself is not the brand (to avoid flagging legitimate brand domains)
-    for brand in known_brands:
-        # If the domain contains the brand name and isn't the brand exactly,
-        # it might be a lookalike (e.g. "google-support.com")
-        if brand in sender_lower and sender_lower != brand + ".com":
-             return True
+LOOKALIKE_SWAPS = {
+    "google": ["goog1e", "g00gle", "googl3", "go0gle"],
+    "microsoft": ["micros0ft", "micr0soft", "m1crosoft"],
+    "apple": ["app1e", "appl3"],
+    "amazon": ["amaz0n", "amaz0n1", "arnazon"],
+    "paypal": ["paypa1", "payp4l"],
+    "facebook": ["faceb00k", "facebok"],
+    "netflix": ["netfl1x", "n3tflix"],
+    "linkedin": ["linked1n", "l1nkedin"],
+    "chase": ["ch4se"],
+}
 
-    return False
+URGENCY_KW = ["urgent", "immediately", "act now", "hurry", "asap",
+              "expires today", "within 24 hours", "24h", "suspended", "locked",
+              "deactivated", "expire", "terminate", "final notice"]
+
+THREAT_KW = ["suspended", "locked", "verify within 24h", "expire", "terminate",
+             "fraud", "unauthorized", "breach", "compromised", "unusual activity",
+             "unusual sign-in", "security alert"]
+
+
+KNOWN_BRANDS = [
+    "microsoft", "google", "apple", "amazon", "paypal", "facebook",
+    "netflix", "linkedin", "chase", "bankofamerica", "wellsfargo", "hsbc",
+    "dhl", "fedex", "ups", "adobe", "dropbox", "spotify",
+]
+
+SUSPICIOUS_TLDS = {
+    "xyz", "top", "click", "club", "online", "site", "win", "loan", "bid",
+    "date", "racing", "stream", "download", "review", "cf", "ga", "gq", "ml",
+    "tk", "buzz",
+}
+
+SHORTENERS = {
+    "bit.ly", "goo.gl", "tinyurl.com", "ow.ly", "t.co", "bit.do", "short.link",
+    "rebrand.ly", "tiny.cc", "is.gd", "buff.ly", "cutt.ly", "s.id",
+}
+
+HARVEST_PATHS = {
+    "/login", "/signin", "/sign-in", "/verify", "/verification", "/account",
+    "/secure", "/update", "/confirm", "/password", "/reset", "/activate",
+    "/webscr",
+}
+
+EXECUTABLE_EXTS = {".exe", ".scr", ".bat", ".cmd", ".pif", ".vbs", ".js",
+                   ".jar", ".dll", ".com", ".msi", ".wsf", ".hta"}
+DOUBLE_EXT_EXEC = {".exe", ".scr", ".bat", ".cmd", ".pif", ".vbs", ".js",
+                   ".jar", ".dll", ".msi"}
+ARCHIVE_EXTS = {".zip", ".rar", ".7z", ".tar", ".gz", ".cab"}
+SUSPICIOUS_ATTACH_EXTS = {".html", ".htm", ".iso", ".lnk", ".zip", ".js", ".vbs", ".hta"}
+BEC_KW = ["wire transfer", "urgent payment", "gift card", "confidential", "do not share",
+           "ceo", "cfo", "executive", "board", "vendor payment", "change bank details",
+           "update payment", "invoice attached", "payroll"]
+EXECUTIVE_TITLES = ["ceo", "cfo", "coo", "president", "director", "chairman"]
+
+CREDENTIAL_KW = ["password", "verify your account", "update your payment",
+                 "credit card", "ssn", "social security", "bank account",
+                 "login credentials", "sign in to confirm", "confirm your identity",
+                 "confirm your email", "validate your account"]
+GREETING_KW = ["dear customer", "dear user", "dear account holder",
+               "dear valued customer", "dear sir/madam", "dear client",
+               "hello customer", "dear member"]
+
+HIDDEN_PATTERNS = [
+    (r"color\s*:\s*#?\s*ffffff", "white text"),
+    (r"background\s*:\s*#?\s*ffffff", "white background"),
+    (r"visibility\s*:\s*hidden", "visibility hidden"),
+    (r"display\s*:\s*none", "display none"),
+    (r"font-size\s*:\s*0", "zero font-size"),
+    (r"color\s*:\s*rgba\s*\(\s*255", "rgba white text"),
+]
+
+
+def _brand_in(text: str, brands: List[str]) -> str:
+    """Return the first known brand found in text, else ''."""
+    tl = text.lower()
+    for b in brands:
+        if b in tl:
+            return b
+    return ""
+
+
+def _text_of(parsed: Dict[str, Any]) -> str:
+    parts = []
+    html = parsed.get("html_body") or ""
+    plain = parsed.get("plain_body") or ""
+    if html:
+        clean = re.sub(r"<script.*?</script>", " ", html, flags=re.IGNORECASE | re.DOTALL)
+        clean = re.sub(r"<style.*?</style>", " ", clean, flags=re.IGNORECASE | re.DOTALL)
+        clean = re.sub(r"<[^>]+>", " ", clean)
+        parts.append(clean)
+    if plain:
+        parts.append(plain)
+    return " ".join(parts).lower()
 
 
 # ── Indicator functions ────────────────────────────────────────────
+# Each returns (bool, evidence_string). evidence is human-readable and
+# specific to the analyzed email.
 
-def check_spf_missing(parsed: dict) -> bool:
-    """SPF record not found in sender's DNS — check if From domain has no SPF."""
+def check_spf(parsed: Dict[str, Any]):
+    ar = parsed.get("auth_results", {})
+    spf = ar.get("spf", "")
+    if not spf:
+        return True, "SPF not present in Authentication-Results header"
+    if spf in ("fail", "softfail", "neutral", "none", "temperror", "permerror"):
+        return True, f"SPF result '{spf}' in Authentication-Results header"
+    return False, ""
+
+
+def check_dkim(parsed: Dict[str, Any]):
+    ar = parsed.get("auth_results", {})
+    dkim = ar.get("dkim", "")
+    if not dkim:
+        return True, "DKIM not present in Authentication-Results header"
+    if dkim in ("fail", "neutral", "none", "temperror", "permerror"):
+        return True, f"DKIM result '{dkim}' in Authentication-Results header"
+    return False, ""
+
+
+def check_dmarc(parsed: Dict[str, Any]):
+    ar = parsed.get("auth_results", {})
+    dmarc = ar.get("dmarc", "")
+    if not dmarc:
+        return True, "DMARC not present in Authentication-Results header"
+    if dmarc in ("fail", "neutral", "none", "temperror", "permerror"):
+        return True, f"DMARC result '{dmarc}' in Authentication-Results header"
+    return False, ""
+
+
+def check_all_auth_fail(parsed: Dict[str, Any]):
+    """SPF + DKIM + DMARC all missing or failing (Critical)."""
+    ar = parsed.get("auth_results", {})
+    spf = ar.get("spf", "")
+    dkim = ar.get("dkim", "")
+    dmarc = ar.get("dmarc", "")
+    bad = lambda r: not r or r in ("fail", "softfail", "neutral", "none", "temperror", "permerror")
+    if bad(spf) and bad(dkim) and bad(dmarc):
+        return True, f"SPF={spf or 'missing'}, DKIM={dkim or 'missing'}, DMARC={dmarc or 'missing'}"
+    return False, ""
+
+
+def _from_replyto_returnpath_mismatch(parsed: Dict[str, Any]):
     from_domain = _domain_from_email(parsed.get("from", ""))
-    if not from_domain:
-        return True  # Can't verify without a sender domain
-    # In a real implementation, we'd do a DNS TXT lookup for "v=spf1 ..."
-    # For now, we check if the header mentions SPF
-    headers = parsed.get("headers", {})
-    headers_str = " ".join(str(v) for v in headers.values()).lower()
-    return "spf" not in headers_str
-
-
-def check_dkim_missing(parsed: dict) -> bool:
-    """DKIM signature not found in email."""
-    headers = parsed.get("headers", {})
-    headers_str = " ".join(str(v) for v in headers.values()).lower()
-    return "dkim" not in headers_str
-
-
-def check_dmarc_missing(parsed: dict) -> bool:
-    """DMARC policy not found in sender's DNS — check if From domain has no DMARC."""
-    from_domain = _domain_from_email(parsed.get("from", ""))
-    if not from_domain:
-        return True
-    headers = parsed.get("headers", {})
-    headers_str = " ".join(str(v) for v in headers.values()).lower()
-    return "dmarc" not in headers_str
-
-
-def check_domain_mismatch(parsed: dict) -> bool:
-    """Display name domain differs from envelope sender."""
-    from_header = parsed.get("from", "")
-    # Get the display name domain from From header
-    from_domain = _domain_from_email(from_header)
-    # In a full implementation, we'd compare with the envelope sender (RFC 5322)
-    # For now, check if the From domain looks different from typical patterns
-    # We'll flag if the From domain is unusual or mismatched with greetings
-    if not from_domain:
-        return True
-    # Simple check: if the domain has an atypical TLD or structure
-    tld_parts = _tld_parts(from_domain)
-    if len(tld_parts) < 2:
-        return True
-    return False  # Will be refined by other checks
-
-
-def check_lookalike_domain(parsed: dict, known_brands: list = None) -> bool:
-    """Sender domain looks similar to legitimate brand."""
-    from_domain = _domain_from_email(parsed.get("from", ""))
-    if not from_domain:
-        return False
-    return _is_lookalike(from_domain, known_brands)
-
-
-def check_urgency_threat_combo(parsed: dict) -> bool:
-    """Urgency keywords combined with threat language."""
-    text = ""
-    html = parsed.get("html_body", "")
-    plain = parsed.get("plain_body", "")
-    if html:
-        text = html
-    if plain:
-        text += " " + plain
-    text = text.lower()
-
-    urgency_kw = ["urgent", "immediately", "act now", "hurry", "asap"]
-    threat_kw = ["suspended", "locked", "verify within 24h", "expire", "terminate"]
-
-    has_urgency = any(kw in text for kw in urgency_kw)
-    has_threat = any(kw in text for kw in threat_kw)
-    return has_urgency and has_threat
-
-
-def check_executable_attachment(parsed: dict) -> bool:
-    """Attachment has executable extension (.exe, .scr, .bat, .cmd)."""
-    extensions = {".exe", ".scr", ".bat", ".cmd", ".pif", ".vbs", ".js", ".jar"}
-    for att in parsed.get("attachments", []):
-        ext = att.get("extension", "").lower()
-        if ext in extensions:
-            return True
-    return False
-
-
-def check_ip_based_url(parsed: dict) -> bool:
-    """URL uses IP address instead of domain name."""
-    links = parsed.get("links", [])
-    for link in links:
-        try:
-            parsed_url = urlparse(link)
-            hostname = parsed_url.hostname or ""
-            if hostname and _is_ip_address(hostname):
-                return True
-        except Exception:
-            continue
-    return False
-
-
-def check_shortened_url(parsed: dict) -> bool:
-    """URL uses URL shortener service (bit.ly, t.co, etc.)."""
-    shortening_services = {"bit.ly", "goo.gl", "tinyurl.com", "ow.ly", "t.co", "bit.do", "short.link"}
-    links = parsed.get("links", [])
-    for link in links:
-        try:
-            parsed_url = urlparse(link)
-            hostname = (parsed_url.hostname or "").lower()
-            if hostname in shortening_services:
-                return True
-        except Exception:
-            continue
-    return False
-
-
-def check_hidden_text(parsed: dict) -> bool:
-    """Text is white-on-white or otherwise hidden in HTML."""
-    html = parsed.get("html_body", "")
-    if not html:
-        return False
-    # Check for common hidden text patterns
-    # white-on-white via style attribute
-    patterns = [
-        r'style="[^"]*color\s*:\s*#?\s*ffffff[^"]*"',  # white text on white bg
-        r'style="[^"]*background\s*:\s*#?\s*ffffff[^"]*"',  # white bg
-        r'style="[^"]*visibility\s*:\s*hidden[^"]*"',
-        r'style="[^"]*display\s*:\s*none[^"]*"',
-    ]
-    count = sum(1 for p in patterns if re.search(p, html, re.IGNORECASE))
-    return count > 0
-
-
-def check_excessive_links(parsed: dict, threshold: int = 10) -> bool:
-    """Email contains more than threshold links."""
-    links = parsed.get("links", [])
-    return len(links) > threshold
-
-
-def check_single_urgency(parsed: dict) -> bool:
-    """Single urgency keyword present."""
-    text = ""
-    html = parsed.get("html_body", "")
-    plain = parsed.get("plain_body", "")
-    if html:
-        text = html
-    if plain:
-        text += " " + plain
-    text = text.lower()
-
-    urgency_kw = ["urgent", "immediately", "act now", "hurry", "asap"]
-    found = [kw for kw in urgency_kw if kw in text]
-    # Single urgency: exactly one type of urgency keyword found (not the combo)
-    return len(found) == 1
-
-
-def check_html_heavy(parsed: dict) -> bool:
-    """High ratio of HTML content to text."""
-    html = parsed.get("html_body", "")
-    plain = parsed.get("plain_body", "")
-
-    if not html and not plain:
-        return False
-
-    html_len = len(html)
-    plain_len = len(plain)
-
-    # If HTML is more than 3x the plain text length, it's HTML-heavy
-    if plain_len > 0:
-        ratio = html_len / plain_len
-        return ratio > 3
-    # If there's HTML but no plain text, flag it
-    return html_len > 200
-
-
-def check_urgency_keyword(parsed: dict) -> bool:
-    """Common urgency keyword detected."""
-    text = ""
-    html = parsed.get("html_body", "")
-    plain = parsed.get("plain_body", "")
-    if html:
-        text = html
-    if plain:
-        text += " " + plain
-    text = text.lower()
-
-    urgency_kw = ["urgent", "immediately", "act now", "hurry", "asap"]
-    return any(kw in text for kw in urgency_kw)
-
-
-def check_threat_keyword(parsed: dict) -> bool:
-    """Common threat keyword detected."""
-    text = ""
-    html = parsed.get("html_body", "")
-    plain = parsed.get("plain_body", "")
-    if html:
-        text = html
-    if plain:
-        text += " " + plain
-    text = text.lower()
-
-    threat_kw = ["suspended", "locked", "verify within 24h", "expire", "terminate", "fraud"]
-    return any(kw in text for kw in threat_kw)
-
-
-def check_mismatched_greeting(parsed: dict) -> bool:
-    """Sender name doesn't match greeting style."""
-    # Simple heuristic: check if the From name suggests a formal business
-    # but the greeting is overly casual or vice versa
-    from_header = parsed.get("from", "")
-    plain_body = parsed.get("plain_body", "")
-    html_body = parsed.get("html_body", "")
-
-    if not from_header or not plain_body:
-        return False
-
-    # Look for common greeting patterns
-    greetings = ["dear", "hello", "hi there", "greetings", "hi"]
-    text_lower = plain_body.lower()
-
-    has_greeting = any(g in text_lower for g in greetings)
-
-    # If there's a greeting but the From header looks like a corporate address, flag it
-    if has_greeting:
-        from_domain = _domain_from_email(from_header)
-        # Corporate-looking domains with generic greetings can be suspicious
-        if from_domain and "." in from_domain:
-            # Heuristic: if the domain is a known brand TLD and greeting is present
-            return True
-
-    return False
-
-
-def check_shortened_link(parsed: dict) -> bool:
-    """Link points to URL shortener service."""
-    # Same as check_shortened_url - deprecated duplicate, kept for API consistency
-    return check_shortened_url(parsed)
-
-
-def check_iframe_present(parsed: dict) -> bool:
-    """Email HTML contains iframe element."""
-    html = parsed.get("html_body", "")
-    if not html:
-        return False
-    return "<iframe" in html.lower() or "<frame" in html.lower()
-
-
-def check_excessive_exclamation(parsed: dict, threshold: int = 3) -> bool:
-    """High number of exclamation marks in body."""
-    text = ""
-    html = parsed.get("html_body", "")
-    plain = parsed.get("plain_body", "")
-    if html:
-        # Remove HTML tags to count raw exclamation marks
-        import re
-        clean = re.sub(r"<[^>]+>", " ", html)
-        text += clean
-    if plain:
-        text += " " + plain
-
-    count = text.count("!")
-    return count > threshold
-
-
-def check_double_extension(parsed: dict) -> bool:
-    """Attachment has double extension (e.g., .pdf.exe)."""
-    for att in parsed.get("attachments", []):
-        ext = att.get("extension", "").lower()
-        # Double extension: last two extensions are both recognized
-        # e.g., .pdf.exe, .docx.scr
-        if ext in {".exe", ".scr", ".bat", ".cmd", ".pif", ".vbs", ".js", ".jar"}:
-            # Check if the filename before this also has an extension
-            filename = att.get("filename", "")
-            # Simple check: if there are 2+ dots in the extension part
-            name_part = os.path.splitext(filename)[0]
-            if "." in name_part:
-                return True
-    return False
-
-
-def check_archive_with_executable(parsed: dict) -> bool:
-    """Archive file (ZIP/RAR) contains executable files."""
-    # Check attachments for archive types
-    archive_exts = {".zip", ".rar", ".7z", ".tar", ".gz", ".cab"}
-    for att in parsed.get("attachments", []):
-        ext = att.get("extension", "").lower()
-        if ext in archive_exts:
-            # This is an archive attachment - in a full implementation,
-            # we'd extract and check contents
-            # For now, check if filename suggests executables inside
-            filename = att.get("filename", "").lower()
-            # Look for executable names inside the archive name
-            exec_exts = {".exe", ".scr", ".bat", ".cmd"}
-            for exec_ext in exec_exts:
-                if exec_ext in filename:
-                    return True
-    return False
-
-
-def check_known_bad_tld(parsed: dict, bad_tlds: list = None) -> bool:
-    """URL uses Top-Level Domain commonly abused in phishing."""
-    if bad_tlds is None:
-        bad_tlds = {"xyz", "top", "club", "online", "site", "win", "ml", "ga", "tk"}
-    links = parsed.get("links", [])
-    for link in links:
-        try:
-            parsed_url = urlparse(link)
-            hostname = parsed_url.hostname or ""
-            if not hostname:
-                continue
-            # Get TLD
-            tld = hostname.split(".")[-1].lower()
-            if tld in bad_tlds:
-                return True
-        except Exception:
-            continue
-    return False
-
-
-def check_display_name_spoof(parsed: dict, known_brands: list = None) -> bool:
-    """Display name spoofs a known person or organization."""
-    if known_brands is None:
-        known_brands = ["microsoft", "google", "apple", "amazon", "paypal", "facebook", "bank"]
-    from_header = parsed.get("from", "")
-    if not from_header:
-        return False
-
-    # Extract the display name (before the <)
-    display_name = from_header
-    m = re.match(r"([^<]+)", display_name)
-    if m:
-        display = m.group(1).strip()
-    else:
-        display = ""
-
-    display_lower = display.lower()
-    for brand in known_brands:
-        if brand in display_lower or display_lower.startswith(brand):
-            return True
-    return False
-
-
-def check_missing_reply_to(parsed: dict) -> bool:
-    """No Reply-To header or Reply-To differs from sender."""
-    headers = parsed.get("headers", {})
-    reply_to = headers.get("reply-to", "")
-    from_header = headers.get("from", "")
-
-    if not from_header:
-        return True  # No From header at all
-
-    if not reply_to:
-        return True  # Missing Reply-To
-
-    # Compare domains
-    from_domain = _domain_from_email(from_header)
+    reply_to = parsed.get("reply_to") or parsed.get("headers", {}).get("reply-to", "")
     reply_domain = _domain_from_email(reply_to)
+    return_path = parsed.get("return_path") or parsed.get("headers", {}).get("return-path", "")
+    rp_domain = _domain_from_email(return_path.strip("<>"))
+
+    mismatches = []
     if from_domain and reply_domain and from_domain != reply_domain:
-        return True
-    return False
+        mismatches.append(f"From ({from_domain}) != Reply-To ({reply_domain})")
+    if from_domain and rp_domain and from_domain != rp_domain:
+        mismatches.append(f"From ({from_domain}) != Return-Path ({rp_domain})")
+    if mismatches:
+        return True, "; ".join(mismatches)
+    return False, ""
 
 
-def check_unusual_attachment_type(parsed: dict) -> bool:
-    """Attachment type unusual for expected correspondence."""
-    # Heuristic: certain attachment types are unusual in general context
-    unusual_exts = {".exe", ".scr", ".bat", ".cmd", ".pif", ".vbs", ".js", ".jar", ".dll"}
+def check_lookalike_domain(parsed: Dict[str, Any]):
+    from_domain = _domain_from_email(parsed.get("from", ""))
+    if not from_domain:
+        return False, ""
+    sld_ = _sld(from_domain)
+    tld_ = _tld(from_domain)
+
+    # Direct typo swaps
+    for brand, swaps in LOOKALIKE_SWAPS.items():
+        for swap in swaps:
+            if swap in sld_:
+                return True, f"Sender domain '{from_domain}' mimics brand '{brand}' via '{swap}'"
+
+    # Brand embedded in domain but not the exact brand domain
+    brand = _brand_in(sld_, [b for b in KNOWN_BRANDS])
+    if brand and sld_ != brand:
+        return True, f"Sender domain '{from_domain}' embeds brand '{brand}' but is not '{brand}.com'"
+
+    return False, ""
+
+
+def check_display_name_spoof(parsed: Dict[str, Any]):
+    from_header = parsed.get("from", "") or ""
+    if not from_header:
+        return False, ""
+    m = re.match(r"([^<]+)", from_header)
+    display = m.group(1).strip().strip('"').strip() if m else ""
+    if not display:
+        return False, ""
+    brand = _brand_in(display, KNOWN_BRANDS)
+    if brand:
+        return True, f"Display name '{display}' spoofs brand '{brand}'"
+    return False, ""
+
+
+def check_urgency_threat_combo(parsed: Dict[str, Any]):
+    text = _text_of(parsed)
+    found_u = [kw for kw in URGENCY_KW if kw in text]
+    found_t = [kw for kw in THREAT_KW if kw in text]
+    if found_u and found_t:
+        return True, f"Urgency ({', '.join(found_u[:3])}) + threat ({', '.join(found_t[:3])})"
+    return False, ""
+
+
+def check_single_urgency(parsed: Dict[str, Any]):
+    text = _text_of(parsed)
+    found = [kw for kw in URGENCY_KW if kw in text]
+    # only flag standalone urgency (not already caught by combo)
+    found_t = [kw for kw in THREAT_KW if kw in text]
+    if found and not found_t:
+        return True, f"Urgency keyword(s): {', '.join(found[:3])}"
+    return False, ""
+
+
+def check_threat_keyword(parsed: Dict[str, Any]):
+    text = _text_of(parsed)
+    found = [kw for kw in THREAT_KW if kw in text]
+    if found:
+        return True, f"Threat keyword(s): {', '.join(found[:3])}"
+    return False, ""
+
+
+def check_executable_attachment(parsed: Dict[str, Any]):
     for att in parsed.get("attachments", []):
-        ext = att.get("extension", "").lower()
-        if ext in unusual_exts:
-            # Unless it's a expected type, flag it
-            # For general use, executables are always unusual in unsolicited email
-            return True
-    return False
+        ext = (att.get("extension") or "").lower()
+        if ext in EXECUTABLE_EXTS:
+            return True, f"Executable attachment: {att.get('filename')} ({ext})"
+    return False, ""
 
 
-def check_link_in_attachment(parsed: dict) -> bool:
-    """Attachment contains embedded links."""
-    # For .eml files, we check the HTML body for links associated with attachments
-    # Heuristic: if there are both attachments and many links, flag it
-    attachments = parsed.get("attachments", [])
+def check_double_extension(parsed: Dict[str, Any]):
+    for att in parsed.get("attachments", []):
+        fname = (att.get("filename") or "").lower()
+        # e.g. report.pdf.exe -> base part still has a dot
+        if "." in fname:
+            parts = fname.split(".")
+            if len(parts) >= 3 and ("." + parts[-1]) in DOUBLE_EXT_EXEC:
+                return True, f"Double-extension attachment: {att.get('filename')}"
+    return False, ""
+
+
+def check_ip_based_url(parsed: Dict[str, Any]):
+    for link in parsed.get("links", []):
+        try:
+            host = urlparse(link).hostname or ""
+            if host and _is_ip_address(host):
+                return True, f"IP-based URL: {link}"
+        except Exception:
+            continue
+    return False, ""
+
+
+def check_shortened_url(parsed: Dict[str, Any]):
+    for link in parsed.get("links", []):
+        try:
+            host = (urlparse(link).hostname or "").lower()
+            if host in SHORTENERS:
+                return True, f"Shortened URL: {link}"
+        except Exception:
+            continue
+    return False, ""
+
+
+def check_suspicious_tld(parsed: Dict[str, Any]):
+    for link in parsed.get("links", []):
+        try:
+            host = urlparse(link).hostname or ""
+            t = _tld(host)
+            if t in SUSPICIOUS_TLDS:
+                return True, f"Suspicious TLD .{t} in URL: {link}"
+        except Exception:
+            continue
+    return False, ""
+
+
+def check_credential_harvest_path(parsed: Dict[str, Any]):
+    for link in parsed.get("links", []):
+        try:
+            path = (urlparse(link).path or "").lower()
+            if any(p in path for p in HARVEST_PATHS):
+                return True, f"Credential-harvesting path in URL: {link}"
+        except Exception:
+            continue
+    return False, ""
+
+
+def check_anchor_url_mismatch(parsed: Dict[str, Any]):
+    html = parsed.get("html_body") or ""
+    anchors = _extract_anchors(html)
+    for href, text in anchors.items():
+        try:
+            host = urlparse(href).hostname or ""
+            if not host:
+                continue
+            clean_text = re.sub(r"http[s]?://", "", text).strip().rstrip("/").lower()
+            if clean_text and clean_text != host and not host.endswith("." + clean_text):
+                return True, f"Anchor text '{text}' != URL host '{host}'"
+        except Exception:
+            continue
+    return False, ""
+
+
+def check_excessive_subdomains(parsed: Dict[str, Any], threshold: int = 3):
+    for link in parsed.get("links", []):
+        try:
+            host = urlparse(link).hostname or ""
+            dots = host.count(".")
+            if dots >= threshold:
+                return True, f"Excessive subdomains in URL: {link}"
+        except Exception:
+            continue
+    return False, ""
+
+
+def check_punycode_homoglyph(parsed: Dict[str, Any]):
+    for link in parsed.get("links", []):
+        try:
+            host = urlparse(link).hostname or ""
+            if host.startswith("xn--"):
+                return True, f"Punycode/IDN homoglyph domain: {host}"
+        except Exception:
+            continue
+    return False, ""
+
+
+def check_excessive_links(parsed: Dict[str, Any], threshold: int = 10):
     links = parsed.get("links", [])
-    if len(links) > 2 and len(attachments) > 0:
-        return True
-    return False
+    if len(links) > threshold:
+        return True, f"{len(links)} links (threshold {threshold})"
+    return False, ""
 
 
-def check_missing_from_header(parsed: dict) -> bool:
-    """Email message missing From header."""
+def check_hidden_text(parsed: Dict[str, Any]):
+    html = parsed.get("html_body") or ""
+    if not html:
+        return False, ""
+    hits = [name for pat, name in HIDDEN_PATTERNS if re.search(pat, html, re.IGNORECASE)]
+    if hits:
+        return True, f"Hidden text: {', '.join(hits[:3])}"
+    return False, ""
+
+
+def check_iframe_present(parsed: Dict[str, Any]):
+    html = parsed.get("html_body") or ""
+    if "<iframe" in html.lower() or "<frame" in html.lower():
+        return True, "Iframe/frame element present in HTML"
+    return False, ""
+
+
+def check_excessive_exclamation(parsed: Dict[str, Any], threshold: int = 3):
+    text = _text_of(parsed)
+    count = text.count("!")
+    if count > threshold:
+        return True, f"{count} exclamation marks (threshold {threshold})"
+    return False, ""
+
+
+def check_mismatched_greeting(parsed: Dict[str, Any]):
+    text = _text_of(parsed)
+    from_header = parsed.get("from", "") or ""
+    has_greeting = any(g in text for g in GREETING_KW)
+    if not has_greeting:
+        return False, ""
+    from_domain = _domain_from_email(from_header)
+    if from_domain and "." in from_domain:
+        brand = _brand_in(from_domain, KNOWN_BRANDS)
+        if brand and _sld(from_domain) != brand:
+            return True, f"Generic greeting with brand-embedding domain '{from_domain}'"
+    return False, ""
+
+
+def check_archive_with_executable(parsed: Dict[str, Any]):
+    for att in parsed.get("attachments", []):
+        ext = (att.get("extension") or "").lower()
+        fname = (att.get("filename") or "").lower()
+        if ext in ARCHIVE_EXTS:
+            for exec_ext in DOUBLE_EXT_EXEC:
+                if exec_ext in fname:
+                    return True, f"Archive attachment suggests executable inside: {att.get('filename')}"
+    return False, ""
+
+
+def check_unusual_attachment_type(parsed: Dict[str, Any]):
+    for att in parsed.get("attachments", []):
+        ext = (att.get("extension") or "").lower()
+        if ext in EXECUTABLE_EXTS:
+            return True, f"Unusual attachment type: {att.get('filename')} ({ext})"
+    return False, ""
+
+
+def check_missing_from_header(parsed: Dict[str, Any]):
     headers = parsed.get("headers", {})
-    return "from" not in headers
+    if not headers.get("from"):
+        return True, "Missing From header"
+    return False, ""
 
 
-# ── Scoring aggregation ────────────────────────────────────────────
+def check_missing_reply_to(parsed: Dict[str, Any]):
+    headers = parsed.get("headers", {})
+    if not headers.get("reply-to"):
+        return True, "Missing Reply-To header"
+    return False, ""
 
-# Map indicator function names to display info
+
+def check_html_heavy(parsed: Dict[str, Any]):
+    html = parsed.get("html_body") or ""
+    plain = parsed.get("plain_body") or ""
+    if not html and not plain:
+        return False, ""
+    if plain and len(html) > 3 * len(plain):
+        return True, f"HTML-heavy ({len(html)} HTML chars vs {len(plain)} plain)"
+    if html and not plain and len(html) > 200:
+        return True, "HTML body with no plain-text alternative"
+    return False, ""
+
+
+# ── Registry ────────────────────────────────────────────────────────
+
+
+def check_homoglyph_lookalike(parsed):
+    from_domain = _domain_from_email(parsed.get("from", ""))
+    if not from_domain: return False, ""
+    sld_ = _sld(from_domain)
+    for brand, swaps in LOOKALIKE_SWAPS.items():
+        for swap in swaps:
+            if swap in sld_:
+                return True, "Homoglyph lookalike domain '%s' mimics '%s'" % (from_domain, brand)
+    for brand in KNOWN_BRANDS:
+        norm = sld_.replace("0","o").replace("1","l").replace("3","e").replace("4","a").replace("5","s")
+        if brand in norm and sld_ != brand:
+            return True, "Lookalike brand domain: %s (mimics %s)" % (from_domain, brand)
+    return False, ""
+
+
+def check_hidden_html_links_forms(parsed):
+    html = parsed.get("html_body") or ""
+    if not html: return False, ""
+    low = html.lower()
+    hits = []
+    if "<form" in low: hits.append("hidden form")
+    if "opacity" in low and "0" in low: hits.append("opacity 0 element")
+    if ("display:none" in low.replace(" ","") or "display: none" in low) and "<a" in low:
+        hits.append("hidden link")
+    if hits: return True, ", ".join(hits)
+    return False, ""
+
+
+def check_base64_obfuscated(parsed):
+    text = (parsed.get("html_body") or "") + " " + (parsed.get("plain_body") or "")
+    if re.search(r"[A-Za-z0-9+/]{40,}={0,2}", text):
+        if "base64" in text.lower() or "atob" in text.lower() or "<script" in text.lower():
+            return True, "Base64/obfuscated payload detected"
+    if "atob(" in text.lower() or "eval(" in text.lower() or "unescape(" in text.lower():
+        return True, "Obfuscated script (atob/eval/unescape) detected"
+    return False, ""
+
+
+def check_suspicious_attachment_types(parsed):
+    for att in parsed.get("attachments", []):
+        ext = (att.get("extension") or "").lower()
+        if ext in SUSPICIOUS_ATTACH_EXTS:
+            return True, "Suspicious attachment type: %s (%s)" % (att.get("filename"), ext)
+    return False, ""
+
+
+def check_bec_executive_impersonation(parsed):
+    from_header = (parsed.get("from") or "").lower()
+    subject = (parsed.get("subject") or "").lower()
+    text = _text_of(parsed)
+    hits = []
+    for t in EXECUTIVE_TITLES:
+        if t in from_header or t in subject:
+            hits.append(t)
+    bec_hits = [kw for kw in BEC_KW if kw in text or kw in subject]
+    if hits and bec_hits:
+        return True, "Executive impersonation (%s) + BEC keywords (%s)" % (", ".join(hits), ", ".join(bec_hits[:3]))
+    if bec_hits and len(bec_hits) >= 2:
+        return True, "BEC keywords: %s" % ", ".join(bec_hits[:4])
+    return False, ""
+
+
+
+def check_url_with_at_symbol(parsed):
+    for link in parsed.get("links", []):
+        if "@" in link.split("//")[-1].split("/")[0]:
+            return True, "URL contains @ symbol (credential phishing): %s" % link
+    return False, ""
+
 INDICATOR_REGISTRY = {
-    "spf_missing": {"name": "SPF Missing", "category": "Low", "weight": 3,
-                    "description": "SPF record not found in sender's DNS"},
-    "dkim_missing": {"name": "DKIM Missing", "category": "Low", "weight": 3,
-                     "description": "DKIM signature not found in email"},
-    "dmarc_missing": {"name": "DMARC Missing", "category": "Low", "weight": 3,
-                      "description": "DMARC policy not found in sender's DNS"},
-    "domain_mismatch": {"name": "Domain Mismatch", "category": "High", "weight": 15,
-                        "description": "Display name domain differs from envelope sender"},
+    "spf_missing": {"name": "SPF Missing/Fail", "category": "Critical", "weight": 25,
+                    "description": "SPF missing or failing in Authentication-Results"},
+    "dkim_missing": {"name": "DKIM Missing/Fail", "category": "Critical", "weight": 25,
+                     "description": "DKIM missing or failing in Authentication-Results"},
+    "dmarc_missing": {"name": "DMARC Missing/Fail", "category": "Critical", "weight": 25,
+                      "description": "DMARC missing or failing in Authentication-Results"},
+    "all_auth_fail": {"name": "All Auth Failing (SPF+DKIM+DMARC)", "category": "Critical", "weight": 25,
+                      "description": "SPF, DKIM and DMARC all missing or failing"},
+    "executable_attachment": {"name": "Executable Attachment", "category": "Critical", "weight": 25,
+                              "description": "Attachment has an executable extension"},
+    "ip_based_url": {"name": "IP-Based URL", "category": "Critical", "weight": 25,
+                     "description": "URL uses an IP address instead of a domain"},
+    "domain_mismatch": {"name": "From/Reply-To Mismatch", "category": "High", "weight": 15,
+                        "description": "From domain differs from Reply-To / Return-Path domain"},
     "lookalike_domain": {"name": "Lookalike Domain", "category": "High", "weight": 15,
-                         "description": "Sender domain looks similar to legitimate brand"},
+                         "description": "Sender domain mimics a known brand"},
     "urgency_threat_combo": {"name": "Urgency + Threat Combo", "category": "High", "weight": 15,
                              "description": "Urgency keywords combined with threat language"},
-    "executable_attachment": {"name": "Executable Attachment", "category": "Critical", "weight": 25,
-                              "description": "Attachment has executable extension (.exe, .scr, .bat, .cmd)"},
-    "ip_based_url": {"name": "IP-Based URL", "category": "Critical", "weight": 25,
-                     "description": "URL uses IP address instead of domain name"},
-    "shortened_url": {"name": "Shortened URL", "category": "Medium", "weight": 8,
-                      "description": "URL uses URL shortener service (bit.ly, t.co, etc.)"},
-    "hidden_text": {"name": "Hidden Text", "category": "Medium", "weight": 8,
-                    "description": "Text is white-on-white or otherwise hidden in HTML"},
-    "excessive_links": {"name": "Excessive Links (>10)", "category": "Medium", "weight": 8,
-                        "description": "Email contains more than 10 links"},
-    "single_urgency": {"name": "Single Urgency Keyword", "category": "Low", "weight": 3,
-                       "description": "Single urgency keyword present (urgent, immediately, act now)"},
-    "html_heavy": {"name": "HTML-Heavy Email", "category": "Low", "weight": 3,
-                   "description": "High ratio of HTML content to text"},
-    "urgent_keyword": {"name": "Urgency Keyword", "category": "Low", "weight": 3,
-                       "description": "Common urgency keyword detected"},
-    "threat_keyword": {"name": "Threat Keyword", "category": "Low", "weight": 3,
-                       "description": "Common threat keyword (suspended, locked, verify within 24h)"},
-    "mismatched_greeting": {"name": "Mismatched Greeting", "category": "Low", "weight": 3,
-                            "description": "Sender name doesn't match greeting style"},
-    "shortened_link": {"name": "Shortened Link", "category": "Medium", "weight": 8,
-                       "description": "Link points to URL shortener service"},
-    "iframe_present": {"name": "Iframe Present", "category": "Medium", "weight": 8,
-                       "description": "Email HTML contains iframe element"},
-    "excessive_exclamation": {"name": "Excessive Exclamation Marks", "category": "Low", "weight": 3,
-                              "description": "High number of exclamation marks in body"},
-    "double_extension": {"name": "Double Extension", "category": "Medium", "weight": 8,
-                         "description": "Attachment has double extension (e.g., .pdf.exe)"},
-    "archive_with_executable": {"name": "Archive with Executable", "category": "Critical", "weight": 25,
-                                "description": "Archive file (ZIP/RAR) contains executable files"},
-    "known_bad_tld": {"name": "Known Bad TLD", "category": "Medium", "weight": 8,
-                      "description": "URL uses Top-Level Domain commonly abused in phishing"},
     "display_name_spoof": {"name": "Display Name Spoofing", "category": "High", "weight": 15,
-                             "description": "Display name spoofs a known person or organization"},
-    "missing_reply_to": {"name": "Missing Reply-To", "category": "Low", "weight": 3,
-                         "description": "No Reply-To header or Reply-To differs from sender"},
-    "unusual_attachment_type": {"name": "Unusual Attachment Type", "category": "Medium", "weight": 8,
-                                "description": "Attachment type unusual for expected correspondence"},
-    "link_in_attachment": {"name": "Link in Attachment", "category": "Medium", "weight": 8,
-                           "description": "Attachment contains embedded links"},
+                           "description": "Display name spoofs a known brand"},
+    "shortened_url": {"name": "Shortened URL", "category": "Medium", "weight": 8,
+                      "description": "URL uses a link-shortening service"},
+    "suspicious_tld": {"name": "Suspicious TLD", "category": "Medium", "weight": 8,
+                       "description": "URL uses a TLD commonly abused in phishing (.xyz, .top, …)"},
+    "credential_harvest_path": {"name": "Credential Harvesting Path", "category": "Medium", "weight": 8,
+                                "description": "URL path suggests credential harvesting (/login, /verify, …)"},
+    "anchor_url_mismatch": {"name": "Anchor/URL Mismatch", "category": "Medium", "weight": 8,
+                            "description": "Visible link text does not match the actual URL host"},
+    "excessive_subdomains": {"name": "Excessive Subdomains", "category": "Medium", "weight": 8,
+                             "description": "URL has an unusual number of subdomains"},
+    "punycode_homoglyph": {"name": "Punycode Domain", "category": "Medium", "weight": 8,
+                           "description": "URL uses an IDN/punycode domain (possible homoglyph)"},
+    "excessive_links": {"name": "Excessive Links", "category": "Medium", "weight": 8,
+                        "description": "More than 10 links in the email"},
+    "hidden_text": {"name": "Hidden Text", "category": "Medium", "weight": 8,
+                    "description": "Hidden text detected in HTML body"},
+    "iframe_present": {"name": "Iframe Present", "category": "Medium", "weight": 8,
+                       "description": "HTML contains iframe/frame element"},
+    "double_extension": {"name": "Double Extension", "category": "Medium", "weight": 8,
+                         "description": "Attachment uses a double extension (e.g. .pdf.exe)"},
+    "archive_with_executable": {"name": "Archive with Executable", "category": "Medium", "weight": 8,
+                                "description": "Archive attachment filename suggests executables inside"},
+    "single_urgency": {"name": "Urgency Keyword", "category": "Low", "weight": 3,
+                       "description": "Standalone urgency keyword (no threat combo)"},
+    "threat_keyword": {"name": "Threat Keyword", "category": "Low", "weight": 3,
+                       "description": "Threat keyword detected"},
+    "html_heavy": {"name": "HTML-Heavy Email", "category": "Low", "weight": 3,
+                   "description": "HTML body much larger than plain-text alternative"},
+    "excessive_exclamation": {"name": "Excessive Exclamation Marks", "category": "Low", "weight": 3,
+                              "description": "More than 3 exclamation marks in body"},
+    "mismatched_greeting": {"name": "Mismatched Greeting", "category": "Low", "weight": 3,
+                            "description": "Generic greeting with suspicious sender domain"},
+    "unusual_attachment_type": {"name": "Unusual Attachment Type", "category": "Low", "weight": 3,
+                                "description": "Attachment has an executable/unsual extension"},
     "missing_from_header": {"name": "Missing From Header", "category": "Low", "weight": 3,
-                            "description": "Email message missing From header"},
+                            "description": "Email is missing a From header"},
+    "missing_reply_to": {"name": "Missing Reply-To", "category": "Low", "weight": 3,
+                         "description": "Email is missing a Reply-To header"},
+    "homoglyph_lookalike": {"name": "Homoglyph/Lookalike Brand Domain", "category": "High", "weight": 15,
+                            "description": "Sender domain uses homoglyphs to mimic a brand"},
+    "hidden_html_links_forms": {"name": "Hidden HTML Links/Forms", "category": "Medium", "weight": 8,
+                                "description": "Hidden links or forms in HTML body"},
+    "base64_obfuscated": {"name": "Base64/Obfuscated Payload", "category": "High", "weight": 15,
+                          "description": "Base64 or obfuscated payload detected"},
+    "suspicious_attachment_type": {"name": "Suspicious Attachment Type", "category": "Medium", "weight": 8,
+                                    "description": "Attachment with suspicious extension (.html/.iso/.lnk/.zip)"},
+    "bec_executive_impersonation": {"name": "BEC/Executive Impersonation", "category": "High", "weight": 15,
+                                    "description": "Executive impersonation or BEC patterns"},
+    "url_with_at_symbol": {"name": "URL With @ Symbol", "category": "Medium", "weight": 8,
+                           "description": "URL contains @ symbol (credential phishing)"},
 }
+
+_CHECKS = [
+    ("spf_missing", check_spf),
+    ("dkim_missing", check_dkim),
+    ("dmarc_missing", check_dmarc),
+    ("all_auth_fail", check_all_auth_fail),
+    ("executable_attachment", check_executable_attachment),
+    ("ip_based_url", check_ip_based_url),
+    ("domain_mismatch", _from_replyto_returnpath_mismatch),
+    ("lookalike_domain", check_lookalike_domain),
+    ("urgency_threat_combo", check_urgency_threat_combo),
+    ("display_name_spoof", check_display_name_spoof),
+    ("shortened_url", check_shortened_url),
+    ("suspicious_tld", check_suspicious_tld),
+    ("credential_harvest_path", check_credential_harvest_path),
+    ("anchor_url_mismatch", check_anchor_url_mismatch),
+    ("excessive_subdomains", lambda p: check_excessive_subdomains(p, threshold=3)),
+    ("punycode_homoglyph", check_punycode_homoglyph),
+    ("excessive_links", lambda p: check_excessive_links(p, threshold=10)),
+    ("hidden_text", check_hidden_text),
+    ("iframe_present", check_iframe_present),
+    ("double_extension", check_double_extension),
+    ("archive_with_executable", check_archive_with_executable),
+    ("single_urgency", check_single_urgency),
+    ("threat_keyword", check_threat_keyword),
+    ("html_heavy", check_html_heavy),
+    ("excessive_exclamation", lambda p: check_excessive_exclamation(p, threshold=3)),
+    ("mismatched_greeting", check_mismatched_greeting),
+    ("unusual_attachment_type", check_unusual_attachment_type),
+    ("missing_from_header", check_missing_from_header),
+    ("missing_reply_to", check_missing_reply_to),
+    ("homoglyph_lookalike", check_homoglyph_lookalike),
+    ("hidden_html_links_forms", check_hidden_html_links_forms),
+    ("base64_obfuscated", check_base64_obfuscated),
+    ("suspicious_attachment_type", check_suspicious_attachment_types),
+    ("bec_executive_impersonation", check_bec_executive_impersonation),
+    ("url_with_at_symbol", check_url_with_at_symbol),
+]
+
+
+def _risk_level(score: int) -> str:
+    if score >= 80:
+        return "Critical"
+    if score >= 60:
+        return "High"
+    if score >= 25:
+        return "Medium"
+    return "Low"
 
 
 def analyze_email(file_path: Optional[str] = None, raw_text: Optional[str] = None) -> dict:
@@ -541,106 +675,62 @@ def analyze_email(file_path: Optional[str] = None, raw_text: Optional[str] = Non
     Returns:
         {
             "score": int (0-100),
-            "indicators": [{"id", "name", "category", "weight", "description", "hit": bool}, ...],
-            "parsed": dict (parsed email metadata),
-            "summary": {
-                "critical": int, "high": int, "medium": int, "low": int
-            }
+            "risk_level": str,
+            "indicators": [{"id", "name", "category", "weight", "description", "hit", "evidence"}],
+            "parsed": dict,
+            "summary": {...}
         }
+
+    Raises ValueError if parsing fails (no silent dummy fallback).
     """
     parsed = parse_email_input(file_path=file_path, raw_text=raw_text)
 
-    # Run all indicator checks
-    findings = []
+    findings: List[dict] = []
     category_tally = {"Critical": 0, "High": 0, "Medium": 0, "Low": 0}
     total_score = 0
 
-    # Define all checks as (func_name, func) pairs
-    checks = [
-        ("spf_missing", check_spf_missing),
-        ("dkim_missing", check_dkim_missing),
-        ("dmarc_missing", check_dmarc_missing),
-        ("domain_mismatch", check_domain_mismatch),
-        ("lookalike_domain", lambda p: check_lookalike_domain(p, known_brands=["microsoft", "google", "apple", "amazon", "paypal", "facebook"])),
-        ("urgency_threat_combo", check_urgency_threat_combo),
-        ("executable_attachment", check_executable_attachment),
-        ("ip_based_url", check_ip_based_url),
-        ("shortened_url", check_shortened_url),
-        ("hidden_text", check_hidden_text),
-        ("excessive_links", lambda p: check_excessive_links(p, threshold=10)),
-        ("single_urgency", check_single_urgency),
-        ("html_heavy", check_html_heavy),
-        ("urgent_keyword", check_urgency_keyword),
-        ("threat_keyword", check_threat_keyword),
-        ("mismatched_greeting", check_mismatched_greeting),
-        ("shortened_link", check_shortened_link),
-        ("iframe_present", check_iframe_present),
-        ("excessive_exclamation", lambda p: check_excessive_exclamation(p, threshold=3)),
-        ("double_extension", check_double_extension),
-        ("archive_with_executable", check_archive_with_executable),
-        ("known_bad_tld", check_known_bad_tld),
-        ("display_name_spoof", check_display_name_spoof),
-        ("missing_reply_to", check_missing_reply_to),
-        ("unusual_attachment_type", check_unusual_attachment_type),
-        ("link_in_attachment", check_link_in_attachment),
-        ("missing_from_header", check_missing_from_header),
-    ]
+    for id_name, func in _CHECKS:
+        hit, evidence = func(parsed)
+        info = INDICATOR_REGISTRY[id_name]
+        category = info["category"]
+        weight = info["weight"]
+        category_tally[category] += 1
+        if hit:
+            total_score += weight
+        findings.append({
+            "id": id_name,
+            "name": info["name"],
+            "category": category,
+            "weight": weight,
+            "description": info["description"],
+            "hit": hit,
+            "evidence": evidence,
+        })
 
-    for id_name, func in checks:
-        try:
-            hit = func(parsed)
-        except Exception:
-            hit = False
-
-        if id_name in INDICATOR_REGISTRY:
-            info = INDICATOR_REGISTRY[id_name]
-            category = info["category"]
-            weight = info["weight"]
-            category_tally[category] += 1
-            total_score += weight if hit else 0
-
-            findings.append({
-                "id": id_name,
-                "name": info["name"],
-                "category": category,
-                "weight": weight,
-                "description": info["description"],
-                "hit": hit
-            })
-
-    # Cap score at 100
     total_score = min(total_score, 100)
 
-    # Determine risk level
-    if total_score >= 75:
-        risk_level = "Critical"
-    elif total_score >= 50:
-        risk_level = "High"
-    elif total_score >= 25:
-        risk_level = "Medium"
-    else:
-        risk_level = "Low"
+    hit_findings = [f for f in findings if f["hit"]]
+    summary = {
+        "critical": sum(1 for f in hit_findings if f["category"] == "Critical"),
+        "high": sum(1 for f in hit_findings if f["category"] == "High"),
+        "medium": sum(1 for f in hit_findings if f["category"] == "Medium"),
+        "low": sum(1 for f in hit_findings if f["category"] == "Low"),
+        "total_indicators": len(findings),
+        "hit_count": len(hit_findings),
+    }
 
     return {
         "score": total_score,
-        "risk_level": risk_level,
+        "risk_level": _risk_level(total_score),
         "indicators": findings,
         "parsed": parsed,
-        "summary": {
-            "critical": category_tally["Critical"],
-            "high": category_tally["High"],
-            "medium": category_tally["Medium"],
-            "low": category_tally["Low"],
-            "total_indicators": len(findings),
-            "hit_count": sum(1 for f in findings if f["hit"]),
-        }
+        "summary": summary,
     }
 
 
 if __name__ == "__main__":
     import sys
     import json
-
     if len(sys.argv) > 1:
         result = analyze_email(file_path=sys.argv[1])
         print(json.dumps(result, indent=2))

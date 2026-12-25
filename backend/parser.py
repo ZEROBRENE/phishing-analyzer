@@ -1,186 +1,329 @@
-"""Email parsing utilities for .eml, .msg, and raw text."""
+"""Email parsing utilities for .eml, .msg, and raw text.
+
+Produces a normalized dict with lowercase header keys and a parsed
+auth_results block (SPF/DKIM/DMARC from the Authentication-Results header)
+so the scoring engine can make real decisions instead of stubbed guesses.
+"""
 import os
+import re
 import email
 from email import policy
 from email.parser import BytesParser
 from typing import Optional, Dict, Any, List
-import re
+
+
+KNOWN_BRANDS = [
+    "microsoft", "google", "apple", "amazon", "paypal", "facebook",
+    "netflix", "linkedin", "chase", "bankofamerica", "wellsfargo", "hsbc",
+    "dhl", "fedex", "ups", "adobe", "dropbox", "spotify",
+]
+
+SUSPICIOUS_TLDS = {
+    "xyz", "top", "click", "club", "online", "site", "win", "loan", "bid",
+    "date", "racing", "stream", "download", "review", "cf", "ga", "gq", "ml",
+    "tk", "buzz",
+}
+
+SHORTENERS = {
+    "bit.ly", "goo.gl", "tinyurl.com", "ow.ly", "t.co", "bit.do", "short.link",
+    "rebrand.ly", "tiny.cc", "is.gd", "buff.ly", "cutt.ly", "s.id",
+}
+
+HARVEST_PATHS = {
+    "/login", "/signin", "/sign-in", "/verify", "/verification", "/account",
+    "/secure", "/update", "/confirm", "/password", "/reset", "/activate",
+    "/webscr",
+}
+
+EXECUTABLE_EXTS = {".exe", ".scr", ".bat", ".cmd", ".pif", ".vbs", ".js",
+                   ".jar", ".dll", ".com", ".msi", ".wsf", ".hta"}
+DOUBLE_EXT_EXEC = {".exe", ".scr", ".bat", ".cmd", ".pif", ".vbs", ".js",
+                   ".jar", ".dll", ".msi"}
+ARCHIVE_EXTS = {".zip", ".rar", ".7z", ".tar", ".gz", ".cab"}
+
+URGENCY_KW = ["urgent", "immediately", "act now", "hurry", "asap",
+              "expires today", "within 24 hours", "24h", "suspended", "locked",
+              "deactivated", "expire", "terminate", "final notice"]
+THREAT_KW = ["suspended", "locked", "verify within 24h", "expire", "terminate",
+             "fraud", "unauthorized", "breach", "compromised", "unusual activity",
+             "unusual sign-in", "security alert"]
+CREDENTIAL_KW = ["password", "verify your account", "update your payment",
+                 "credit card", "ssn", "social security", "bank account",
+                 "login credentials", "sign in to confirm", "confirm your identity",
+                 "confirm your email", "validate your account"]
+GREETING_KW = ["dear customer", "dear user", "dear account holder",
+               "dear valued customer", "dear sir/madam", "dear client",
+               "hello customer", "dear member"]
+
+HIDDEN_PATTERNS = [
+    (r"color\s*:\s*#?\s*ffffff", "white text"),
+    (r"background\s*:\s*#?\s*ffffff", "white background"),
+    (r"visibility\s*:\s*hidden", "visibility hidden"),
+    (r"display\s*:\s*none", "display none"),
+    (r"font-size\s*:\s*0", "zero font-size"),
+    (r"color\s*:\s*rgba\s*\(\s*255", "rgba white text"),
+]
+
+LOOKALIKE_SWAPS = {
+    "google": ["goog1e", "g00gle", "googl3", "go0gle"],
+    "microsoft": ["micros0ft", "micr0soft", "m1crosoft"],
+    "apple": ["app1e", "appl3"],
+    "amazon": ["amaz0n", "amaz0n1", "arnazon"],
+    "paypal": ["paypa1", "payp4l"],
+    "facebook": ["faceb00k", "facebok"],
+    "netflix": ["netfl1x", "n3tflix"],
+    "linkedin": ["linked1n", "l1nkedin"],
+    "chase": ["ch4se"],
+}
+
+
+def _lower_headers(msg) -> Dict[str, str]:
+    """Return message headers as a lowercase-keyed dict (last value wins)."""
+    headers: Dict[str, str] = {}
+    for key, value in msg.items():
+        headers[key.strip().lower()] = str(value)
+    return headers
+
+
+def _parse_auth_results(headers: Dict[str, str]) -> Dict[str, str]:
+    """Parse the Authentication-Results header into {spf/dkim/dmarc: result}."""
+    ar: Dict[str, str] = {}
+    raw = headers.get("authentication-results", "")
+    if not raw:
+        return ar
+    for part in re.split(r";\s*", raw):
+        part = part.strip()
+        if not part:
+            continue
+        m = re.match(r"(spf|dkim|dmarc)\s*=\s*([a-z0-9_.-]+)", part, re.IGNORECASE)
+        if m:
+            ar[m.group(1).lower()] = m.group(2).lower()
+    return ar
+
+
+def _extract_urls(html: str, plain: str) -> List[str]:
+    """Collect every http(s) URL from HTML hrefs and plain text."""
+    links: List[str] = []
+    seen = set()
+
+    def add(u: str) -> None:
+        u = u.strip().rstrip(".,);]>'\"")
+        if u and u not in seen:
+            seen.add(u)
+            links.append(u)
+
+    for u in re.findall(r"https?://[^\s<>" r"\\)\],;]+", plain):
+        add(u)
+    for m in re.finditer(r'href\s*=\s*["\']([^"\']+)', html, re.IGNORECASE):
+        add(m.group(1))
+    return links
+
+
+def _extract_anchors(html: str) -> Dict[str, str]:
+    """Map href -> visible anchor text for <a> tags."""
+    anchors: Dict[str, str] = {}
+    for m in re.finditer(
+        r"<a\s+[^>]*href\s*=\s*[\"']([^\"']+)[\"'][^>]*>(.*?)</a>",
+        html, re.IGNORECASE | re.DOTALL,
+    ):
+        href = m.group(1)
+        text = re.sub(r"<[^>]+>", " ", m.group(2))
+        text = re.sub(r"\s+", " ", text).strip()
+        anchors[href] = text
+    return anchors
 
 
 def parse_eml_file(file_path: str) -> Dict[str, Any]:
-    """Parse an .eml file and extract headers, body, links, and attachments."""
+    """Parse an .eml file and extract headers, body, links, attachments."""
     with open(file_path, "rb") as f:
         msg = BytesParser(policy=policy.default).parse(f)
 
-    result = {
-        "headers": {},
-        "body": "",
-        "html_body": "",
-        "plain_body": "",
-        "subject": msg.subject or "",
-        "from": str(msg["from"]) if msg["from"] else "",
-        "to": str(msg["to"]) if msg["to"] else "",
-        "date": str(msg["date"]) if msg["date"] else "",
-        "links": [],
-        "attachments": [],
-    }
+    headers = _lower_headers(msg)
+    plain_body = ""
+    html_body = ""
+    attachments: List[Dict[str, Any]] = []
 
-    # Extract headers
-    for header in msg.headers:
-        result["headers"][header] = msg[header]
-
-    # Extract body parts
     if msg.is_multipart():
         for part in msg.walk():
             content_type = part.get_content_type()
-            content_disposition = part.get("Content-Disposition", "")
+            disposition = (part.get("Content-Disposition") or "").lower()
+            payload = part.get_payload(decode=True)
+            text = payload.decode("utf-8", errors="replace") if payload else ""
+            is_attachment = "attachment" in disposition or part.get_content_disposition() == "attachment"
 
-            if content_type == "text/plain":
-                try:
-                    payload = part.get_payload(decode=True)
-                    result["plain_body"] = payload.decode("utf-8", errors="replace") if payload else ""
-                except Exception:
-                    result["plain_body"] = ""
-            elif content_type == "text/html":
-                try:
-                    payload = part.get_payload(decode=True)
-                    result["html_body"] = payload.decode("utf-8", errors="replace") if payload else ""
-                except Exception:
-                    result["html_body"] = ""
+            if content_type == "text/plain" and not is_attachment:
+                plain_body = text
+            elif content_type == "text/html" and not is_attachment:
+                html_body = text
 
-            # Handle attachments
-            if "attachment" in content_disposition.lower() or part.get_content_disposition() == "attachment":
-                filename = part.get_filename()
-                if filename:
-                    ext = os.path.splitext(filename)[1].lower()
-                    attachment_info = {
-                        "filename": filename,
-                        "extension": ext,
-                        "content_type": content_type,
-                        "size": len(part.get_payload(decode=True)) if part.get_payload(decode=True) else 0,
-                    }
-                    result["attachments"].append(attachment_info)
+            if is_attachment:
+                filename = part.get_filename() or "unknown"
+                ext = os.path.splitext(filename)[1].lower()
+                attachments.append({
+                    "filename": filename,
+                    "extension": ext,
+                    "content_type": content_type,
+                    "size": len(payload) if payload else 0,
+                })
     else:
-        # Single part message
         content_type = msg.get_content_type()
-        try:
-            payload = msg.get_payload(decode=True)
-            if content_type == "text/plain":
-                result["plain_body"] = payload.decode("utf-8", errors="replace") if payload else ""
-            elif content_type == "text/html":
-                result["html_body"] = payload.decode("utf-8", errors="replace") if payload else ""
-        except Exception:
-            pass
+        payload = msg.get_payload(decode=True)
+        text = payload.decode("utf-8", errors="replace") if payload else ""
+        if content_type == "text/html":
+            html_body = text
+        else:
+            plain_body = text
 
-    # Extract links from HTML body
-    if result["html_body"]:
-        hrefs = re.findall(r'href=[\"\']?([^\^\"\'\>\s]+)', result["html_body"])
-        result["links"] = hrefs
+    links = _extract_urls(html_body, plain_body)
+    auth_results = _parse_auth_results(headers)
 
-    return result
+    return {
+        "headers": headers,
+        "auth_results": auth_results,
+        "body": plain_body or html_body,
+        "html_body": html_body,
+        "plain_body": plain_body,
+        "subject": msg.get("subject", "") or "",
+        "from": headers.get("from", "") or "",
+        "to": headers.get("to", "") or "",
+        "date": headers.get("date", "") or "",
+        "reply_to": headers.get("reply-to", "") or "",
+        "return_path": headers.get("return-path", "") or "",
+        "received": list(msg.get_all("received") or []),
+        "links": links,
+        "attachments": attachments,
+    }
 
 
 def parse_raw_text(raw_text: str) -> Dict[str, Any]:
-    """Parse raw email text string."""
+    """Parse raw email text string (headers, blank line, body)."""
     parts = raw_text.split("\n\n", 1)
-    headers_text = parts[0] if len(parts) > 0 else raw_text
+    headers_text = parts[0]
     body_text = parts[1] if len(parts) > 1 else ""
 
-    result = {
-        "headers": {},
+    headers: Dict[str, str] = {}
+    subject = from_ = to = date = reply_to = return_path = ""
+    for line in headers_text.split("\n"):
+        if ":" not in line:
+            continue
+        key, value = line.split(":", 1)
+        key = key.strip()
+        value = value.strip()
+        headers[key.lower()] = value
+        kl = key.lower()
+        if kl == "subject":
+            subject = value
+        elif kl == "from":
+            from_ = value
+        elif kl == "to":
+            to = value
+        elif kl == "date":
+            date = value
+        elif kl == "reply-to":
+            reply_to = value
+        elif kl == "return-path":
+            return_path = value
+
+    auth_results = _parse_auth_results(headers)
+    plain_body = body_text
+    links = _extract_urls("", body_text)
+
+    return {
+        "headers": headers,
+        "auth_results": auth_results,
         "body": body_text,
         "html_body": "",
-        "plain_body": "",
-        "subject": "",
-        "from": "",
-        "to": "",
-        "date": "",
-        "links": [],
+        "plain_body": plain_body,
+        "subject": subject,
+        "from": from_,
+        "to": to,
+        "date": date,
+        "reply_to": reply_to,
+        "return_path": return_path,
+        "received": [],
+        "links": links,
         "attachments": [],
     }
-
-    for line in headers_text.split("\n"):
-        if ":" in line:
-            key, value = line.split(":", 1)
-            result["headers"][key.strip()] = value.strip()
-        if line.lower().startswith("subject:"):
-            result["subject"] = line.split(":", 1)[1].strip()
-        if line.lower().startswith("from:"):
-            result["from"] = line.split(":", 1)[1].strip()
-        if line.lower().startswith("to:"):
-            result["to"] = line.split(":", 1)[1].strip()
-        if line.lower().startswith("date:"):
-            result["date"] = line.split(":", 1)[1].strip()
-
-    result["plain_body"] = body_text
-    result["html_body"] = body_text
-
-    hrefs = re.findall(r'https?://[^\s<>"]+[^\s<>\"\)\],;]', body_text)
-    result["links"] = hrefs
-
-    return result
 
 
 def parse_msg_file(file_path: str) -> Dict[str, Any]:
     """Parse a .msg file (Outlook format) using extract-msg."""
     try:
         import extract_msg
-        msg = extract_msg.Message(file_path)
+    except Exception as exc:
+        raise ValueError(f"extract-msg not available to parse .msg: {exc}") from exc
 
-        result = {
-            "headers": {
-                "subject": msg.subject or "",
-                "from": msg.sender or "",
-                "to": msg.to or "",
-                "date": msg.date or "",
-            },
-            "body": msg.body or "",
-            "html_body": msg.htmlBody or "",
-            "plain_body": msg.body or "",
-            "subject": msg.subject or "",
-            "from": msg.sender or "",
-            "to": msg.to or "",
-            "date": msg.date or "",
-            "links": [],
-            "attachments": [],
-        }
+    msg = extract_msg.Message(file_path)
+    try:
+        headers: Dict[str, str] = {}
+        if msg.subject:
+            headers["subject"] = msg.subject
+        if msg.sender:
+            headers["from"] = msg.sender
+        if msg.to:
+            headers["to"] = msg.to
+        if msg.date:
+            headers["date"] = msg.date
+        if getattr(msg, "reply_to", None):
+            headers["reply-to"] = msg.reply_to
 
-        if result["html_body"]:
-            hrefs = re.findall(r'href=[\"\']?([^\^\"\'\>\s]+)', result["html_body"])
-            result["links"] = list(set(hrefs))
+        body = msg.body or ""
+        html_body = msg.htmlBody or ""
+        auth_results = _parse_auth_results(headers)
+        links = _extract_urls(html_body, body)
 
+        attachments: List[Dict[str, Any]] = []
         if msg.attachments:
             for attachment in msg.attachments:
                 filename = attachment.longFilename or attachment.shortFilename or "unknown"
                 ext = os.path.splitext(filename)[1].lower()
-                attachment_info = {
+                attachments.append({
                     "filename": filename,
                     "extension": ext,
-                    "content_type": getattr(attachment, 'mimeType', 'application/octet-stream'),
-                    "size": attachment.fileSize if hasattr(attachment, 'fileSize') else 0,
-                }
-                result["attachments"].append(attachment_info)
+                    "content_type": getattr(attachment, "mimeType", "application/octet-stream") or "application/octet-stream",
+                    "size": attachment.fileSize if hasattr(attachment, "fileSize") else 0,
+                })
 
-        msg.close()
-        return result
-
-    except Exception:
-        return parse_eml_file(file_path)
+        return {
+            "headers": headers,
+            "auth_results": auth_results,
+            "body": body,
+            "html_body": html_body,
+            "plain_body": body,
+            "subject": msg.subject or "",
+            "from": msg.sender or "",
+            "to": msg.to or "",
+            "date": msg.date or "",
+            "reply_to": getattr(msg, "reply_to", "") or "",
+            "return_path": headers.get("return-path", "") or "",
+            "received": [],
+            "links": links,
+            "attachments": attachments,
+        }
+    finally:
+        try:
+            msg.close()
+        except Exception:
+            pass
 
 
 def parse_email_input(file_path: Optional[str] = None, raw_text: Optional[str] = None) -> Dict[str, Any]:
-    """Entry point: parse either a file or raw text."""
+    """Entry point: parse either a file or raw text.
+
+    Raises ValueError on missing/unsupported input so callers surface real
+    errors instead of silently returning dummy results.
+    """
     if file_path and os.path.exists(file_path):
         ext = os.path.splitext(file_path)[1].lower()
         if ext == ".eml":
             return parse_eml_file(file_path)
         elif ext == ".msg":
             return parse_msg_file(file_path)
+        elif ext == ".txt" and raw_text:
+            return parse_raw_text(raw_text)
         else:
-            if raw_text:
-                return parse_raw_text(raw_text)
-            return {"error": f"Unsupported file type: {ext}"}
-    elif raw_text:
+            raise ValueError(f"Unsupported file type: {ext}")
+    elif raw_text is not None:
         return parse_raw_text(raw_text)
     else:
-        return {"error": "No input provided"}
+        raise ValueError("No email input provided")
