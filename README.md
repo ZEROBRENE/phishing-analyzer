@@ -35,7 +35,14 @@ phishing-analyzer/
 
 ## Quick start
 
-### Backend
+### One-click (Windows)
+
+Double-click `start.bat` (or run it from a terminal). It creates the Python venv, installs backend + frontend dependencies, copies `.env.example` to `.env`, and launches both servers in separate windows:
+
+- Backend: http://localhost:8000 (Swagger docs at `/docs`)
+- Frontend: http://localhost:3000
+
+### Backend (manual)
 
 ```bash
 cd backend
@@ -80,9 +87,21 @@ curl -X POST http://localhost:8000/api/analyze -d "raw_text=From: ... "
 
 ## Tests
 
+### One-click (Windows)
+
+Double-click `test.bat` to run backend pytest plus frontend lint and build.
+
+### Manual
+
 ```bash
 cd backend
 pytest -v
+```
+
+```bash
+cd frontend
+npm run lint
+npm run build
 ```
 
 ## Configuration
