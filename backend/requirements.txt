@@ -1,0 +1,14 @@
+fastapi
+uvicorn
+python-multipart
+fpdf2
+extract-msg
+tldextract
+python-magic
+beautifulsoup4
+requests
+lark
+oletools
+msoffcrypto-tool
+pillow
+cryptography

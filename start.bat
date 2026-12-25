@@ -10,7 +10,8 @@ if not exist backend\.venv (
   python -m venv backend\.venv
 )
 call backend\.venv\Scripts\activate.bat
-pip install -q -r backend\requirements.txt 2>nul || pip install -q fastapi uvicorn python-magic extract-msg fpdf2 tldextract
+echo Installing/updating backend dependencies...
+pip install -q -r backend\requirements.txt
 
 if not exist backend\.env (
   copy backend\.env.example backend\.env >nul
