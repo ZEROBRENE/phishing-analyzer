@@ -2,17 +2,48 @@
 
 import React, { useState } from 'react';
 import {
-  ShieldAlert, ShieldCheck, Shield, Upload, FileText, Terminal,
-  Download, AlertTriangle, CheckCircle, Info, ChevronDown, ChevronUp,
-  ExternalLink, Paperclip, Code, RefreshCw
+  ShieldAlert, Upload, FileText, Terminal,
+  Download, ChevronDown, ChevronUp, Paperclip, RefreshCw
 } from 'lucide-react';
+
+interface Indicator {
+  id: string;
+  name: string;
+  category: string;
+  weight: number;
+  description: string;
+  hit: boolean;
+  evidence: string;
+}
+
+interface Attachment {
+  filename: string;
+  extension: string;
+  size: number;
+}
+
+interface AnalysisResult {
+  score: number;
+  risk_level: string;
+  indicators: Indicator[];
+  summary: { critical: number; high: number; medium: number; low: number };
+  parsed: {
+    subject: string;
+    from: string;
+    plain_body: string;
+    html_body: string;
+    headers: Record<string, string>;
+    links: string[];
+    attachments: Attachment[];
+  };
+}
 
 export default function Home() {
   const [activeTab, setActiveTab] = useState<'upload' | 'paste'>('upload');
   const [rawText, setRawText] = useState('');
   const [file, setFile] = useState<File | null>(null);
   const [loading, setLoading] = useState(false);
-  const [analysisResult, setAnalysisResult] = useState<any>(null);
+  const [analysisResult, setAnalysisResult] = useState<AnalysisResult | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   // UI state
@@ -30,9 +61,9 @@ export default function Home() {
 
     try {
       const formData = new FormData();
-      if (file) {
+      if (activeTab === 'upload' && file) {
         formData.append('file', file);
-      } else if (rawText) {
+      } else if (activeTab === 'paste' && rawText) {
         formData.append('raw_text', rawText);
       } else {
         setError('Please upload an email file or paste raw email text.');
@@ -52,8 +83,8 @@ export default function Home() {
 
       const data = await res.json();
       setAnalysisResult(data);
-    } catch (err: any) {
-      setError(err.message || 'An error occurred during analysis');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'An error occurred during analysis');
     } finally {
       setLoading(false);
     }
@@ -78,8 +109,8 @@ export default function Home() {
       document.body.appendChild(a);
       a.click();
       a.remove();
-    } catch (err: any) {
-      alert(err.message || 'Failed to export PDF');
+    } catch (err) {
+      alert(err instanceof Error ? err.message : 'Failed to export PDF');
     }
   };
 
@@ -263,8 +294,8 @@ Support Team`);
                       stroke="currentColor"
                       strokeWidth="8"
                       className={
-                        analysisResult.score >= 75 ? 'text-rose-500' :
-                        analysisResult.score >= 50 ? 'text-amber-500' :
+                        analysisResult.score >= 80 ? 'text-rose-500' :
+                        analysisResult.score >= 60 ? 'text-amber-500' :
                         analysisResult.score >= 25 ? 'text-yellow-500' : 'text-emerald-500'
                       }
                       fill="transparent"
@@ -333,8 +364,8 @@ Support Team`);
 
                 <div className="space-y-4">
                   {['Critical', 'High', 'Medium', 'Low'].map((cat) => {
-                    const hits = analysisResult.indicators.filter((ind: any) => ind.category === cat && ind.hit);
-                    const allCatInds = analysisResult.indicators.filter((ind: any) => ind.category === cat);
+                    const hits = analysisResult.indicators.filter((ind) => ind.category === cat && ind.hit);
+                    const allCatInds = analysisResult.indicators.filter((ind) => ind.category === cat);
                     if (allCatInds.length === 0) return null;
 
                     return (
@@ -359,14 +390,14 @@ Support Team`);
 
                         {expandedCategories[cat] && (
                           <div className="divide-y divide-[#1E293B]">
-                            {allCatInds.map((ind: any) => (
+                            {allCatInds.map((ind) => (
                               <div key={ind.id} className={`p-4 flex items-start justify-between text-xs font-mono ${ind.hit ? 'bg-rose-950/10' : ''}`}>
                                 <div className="space-y-1 pr-4">
                                   <div className="flex items-center space-x-2">
                                     <span className={ind.hit ? 'text-slate-100 font-bold' : 'text-slate-500'}>{ind.name}</span>
                                     <span className="text-[10px] text-slate-500">({ind.weight} pts)</span>
                                   </div>
-                                  <p className="text-slate-400 text-[11px]">{ind.description}</p>
+                                  <p className="text-slate-400 text-[11px]">{ind.hit && ind.evidence ? ind.evidence : ind.description}</p>
                                 </div>
                                 <div>
                                   {ind.hit ? (
@@ -415,7 +446,7 @@ Support Team`);
 
                   {previewTab === 'headers' && (
                     <div className="space-y-2">
-                      {Object.entries(analysisResult.parsed.headers || {}).map(([k, v]: [string, any]) => (
+                      {Object.entries(analysisResult.parsed.headers || {}).map(([k, v]) => (
                         <div key={k} className="border-b border-slate-900 pb-1">
                           <span className="text-rose-400">{k}:</span> <span className="text-slate-400">{String(v)}</span>
                         </div>
@@ -428,12 +459,9 @@ Support Team`);
                       {analysisResult.parsed.links?.length === 0 ? (
                         <span className="text-slate-500">No links detected.</span>
                       ) : (
-                        analysisResult.parsed.links?.map((link: string, idx: number) => (
+                        analysisResult.parsed.links?.map((link, idx) => (
                           <div key={idx} className="break-all border-b border-slate-900 pb-2 flex items-start justify-between">
                             <span className="text-blue-400">{link}</span>
-                            <a href={link} target="_blank" rel="noreferrer" className="text-slate-500 hover:text-slate-300 ml-2">
-                              <ExternalLink className="w-3 h-3" />
-                            </a>
                           </div>
                         ))
                       )}
@@ -445,7 +473,7 @@ Support Team`);
                       {analysisResult.parsed.attachments?.length === 0 ? (
                         <span className="text-slate-500">No attachments found.</span>
                       ) : (
-                        analysisResult.parsed.attachments?.map((att: any, idx: number) => (
+                        analysisResult.parsed.attachments?.map((att, idx) => (
                           <div key={idx} className="p-2 bg-slate-900/50 rounded border border-slate-800 flex items-center justify-between">
                             <div className="flex items-center space-x-2">
                               <Paperclip className="w-3.5 h-3.5 text-rose-400" />

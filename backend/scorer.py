@@ -20,7 +20,6 @@ evidence (domains, headers, URLs).
 """
 
 import re
-import os
 from urllib.parse import urlparse
 from typing import Optional, Dict, Any, List
 
@@ -56,8 +55,10 @@ def _tld(domain: str) -> str:
 
 def _sld(domain: str) -> str:
     """Second-level domain (e.g. 'google' from 'google.com')."""
-    parts = domain.split(".")
-    return parts[-2].lower() if len(parts) >= 2 else domain.lower()
+    parts = domain.lower().split(".")
+    if len(parts) >= 3 and len(parts[-1]) == 2 and parts[-2] in ("co", "com", "net", "org", "ac", "gov"):
+        return parts[-3]  # amazon.co.uk -> amazon
+    return parts[-2] if len(parts) >= 2 else parts[0]
 
 
 LOOKALIKE_SWAPS = {
@@ -133,11 +134,19 @@ HIDDEN_PATTERNS = [
 ]
 
 
+def _has_kw(kw: str, text: str) -> bool:
+    """Whole-word match, so 'ssn' does not fire on 'classname'."""
+    end = r"(?!\w)" if len(kw) <= 5 else ""
+    return re.search(r"(?<!\w)" + re.escape(kw) + end, text) is not None
+
+
 def _brand_in(text: str, brands: List[str]) -> str:
     """Return the first known brand found in text, else ''."""
     tl = text.lower()
     for b in brands:
-        if b in tl:
+        # short names (ups, dhl, chase) must be whole words: not "groups"
+        pat = r"(?<![a-z])" + b + r"(?![a-z])" if len(b) <= 5 else b
+        if re.search(pat, tl):
             return b
     return ""
 
@@ -163,6 +172,8 @@ def _text_of(parsed: Dict[str, Any]) -> str:
 def check_spf(parsed: Dict[str, Any]):
     ar = parsed.get("auth_results", {})
     spf = ar.get("spf", "")
+    if not ar:
+        return False, ""  # no Authentication-Results header: cannot judge
     if not spf:
         return True, "SPF not present in Authentication-Results header"
     if spf in ("fail", "softfail", "neutral", "none", "temperror", "permerror"):
@@ -173,6 +184,8 @@ def check_spf(parsed: Dict[str, Any]):
 def check_dkim(parsed: Dict[str, Any]):
     ar = parsed.get("auth_results", {})
     dkim = ar.get("dkim", "")
+    if not ar:
+        return False, ""  # no Authentication-Results header: cannot judge
     if not dkim:
         return True, "DKIM not present in Authentication-Results header"
     if dkim in ("fail", "neutral", "none", "temperror", "permerror"):
@@ -183,6 +196,8 @@ def check_dkim(parsed: Dict[str, Any]):
 def check_dmarc(parsed: Dict[str, Any]):
     ar = parsed.get("auth_results", {})
     dmarc = ar.get("dmarc", "")
+    if not ar:
+        return False, ""  # no Authentication-Results header: cannot judge
     if not dmarc:
         return True, "DMARC not present in Authentication-Results header"
     if dmarc in ("fail", "neutral", "none", "temperror", "permerror"):
@@ -196,7 +211,12 @@ def check_all_auth_fail(parsed: Dict[str, Any]):
     spf = ar.get("spf", "")
     dkim = ar.get("dkim", "")
     dmarc = ar.get("dmarc", "")
-    bad = lambda r: not r or r in ("fail", "softfail", "neutral", "none", "temperror", "permerror")
+    if not ar:
+        return False, ""
+
+    def bad(r):
+        return not r or r in ("fail", "softfail", "neutral", "none", "temperror", "permerror")
+
     if bad(spf) and bad(dkim) and bad(dmarc):
         return True, f"SPF={spf or 'missing'}, DKIM={dkim or 'missing'}, DMARC={dmarc or 'missing'}"
     return False, ""
@@ -224,7 +244,6 @@ def check_lookalike_domain(parsed: Dict[str, Any]):
     if not from_domain:
         return False, ""
     sld_ = _sld(from_domain)
-    tld_ = _tld(from_domain)
 
     # Direct typo swaps
     for brand, swaps in LOOKALIKE_SWAPS.items():
@@ -249,15 +268,15 @@ def check_display_name_spoof(parsed: Dict[str, Any]):
     if not display:
         return False, ""
     brand = _brand_in(display, KNOWN_BRANDS)
-    if brand:
+    if brand and _sld(_domain_from_email(from_header)) != brand:
         return True, f"Display name '{display}' spoofs brand '{brand}'"
     return False, ""
 
 
 def check_urgency_threat_combo(parsed: Dict[str, Any]):
     text = _text_of(parsed)
-    found_u = [kw for kw in URGENCY_KW if kw in text]
-    found_t = [kw for kw in THREAT_KW if kw in text]
+    found_u = [kw for kw in URGENCY_KW if _has_kw(kw, text)]
+    found_t = [kw for kw in THREAT_KW if _has_kw(kw, text)]
     if found_u and found_t:
         return True, f"Urgency ({', '.join(found_u[:3])}) + threat ({', '.join(found_t[:3])})"
     return False, ""
@@ -265,9 +284,9 @@ def check_urgency_threat_combo(parsed: Dict[str, Any]):
 
 def check_single_urgency(parsed: Dict[str, Any]):
     text = _text_of(parsed)
-    found = [kw for kw in URGENCY_KW if kw in text]
+    found = [kw for kw in URGENCY_KW if _has_kw(kw, text)]
     # only flag standalone urgency (not already caught by combo)
-    found_t = [kw for kw in THREAT_KW if kw in text]
+    found_t = [kw for kw in THREAT_KW if _has_kw(kw, text)]
     if found and not found_t:
         return True, f"Urgency keyword(s): {', '.join(found[:3])}"
     return False, ""
@@ -275,7 +294,7 @@ def check_single_urgency(parsed: Dict[str, Any]):
 
 def check_threat_keyword(parsed: Dict[str, Any]):
     text = _text_of(parsed)
-    found = [kw for kw in THREAT_KW if kw in text]
+    found = [kw for kw in THREAT_KW if _has_kw(kw, text)]
     if found:
         return True, f"Threat keyword(s): {', '.join(found[:3])}"
     return False, ""
@@ -354,7 +373,12 @@ def check_anchor_url_mismatch(parsed: Dict[str, Any]):
             if not host:
                 continue
             clean_text = re.sub(r"http[s]?://", "", text).strip().rstrip("/").lower()
-            if clean_text and clean_text != host and not host.endswith("." + clean_text):
+            shown = re.match(r"(?:www\.)?((?:[a-z0-9-]+\.)+[a-z]{2,})(?:[/:?#]\S*)?$", clean_text)
+            if not shown:
+                continue  # "Click here" etc. claims no destination
+            claimed = shown.group(1)
+            actual = host[4:] if host.startswith("www.") else host
+            if actual != claimed and not actual.endswith("." + claimed):
                 return True, f"Anchor text '{text}' != URL host '{host}'"
         except Exception:
             continue
@@ -488,7 +512,7 @@ def check_homoglyph_lookalike(parsed):
                 return True, "Homoglyph lookalike domain '%s' mimics '%s'" % (from_domain, brand)
     for brand in KNOWN_BRANDS:
         norm = sld_.replace("0","o").replace("1","l").replace("3","e").replace("4","a").replace("5","s")
-        if brand in norm and sld_ != brand:
+        if brand in norm and brand not in sld_:
             return True, "Lookalike brand domain: %s (mimics %s)" % (from_domain, brand)
     return False, ""
 
@@ -530,9 +554,9 @@ def check_bec_executive_impersonation(parsed):
     text = _text_of(parsed)
     hits = []
     for t in EXECUTIVE_TITLES:
-        if t in from_header or t in subject:
+        if _has_kw(t, from_header) or _has_kw(t, subject):
             hits.append(t)
-    bec_hits = [kw for kw in BEC_KW if kw in text or kw in subject]
+    bec_hits = [kw for kw in BEC_KW if _has_kw(kw, text) or _has_kw(kw, subject)]
     if hits and bec_hits:
         return True, "Executive impersonation (%s) + BEC keywords (%s)" % (", ".join(hits), ", ".join(bec_hits[:3]))
     if bec_hits and len(bec_hits) >= 2:
@@ -659,6 +683,24 @@ _CHECKS = [
 ]
 
 
+# Indicators in one group describe the same problem, so only the heaviest counts.
+_SCORE_GROUPS = [
+    {"spf_missing", "dkim_missing", "dmarc_missing", "all_auth_fail"},
+    {"lookalike_domain", "homoglyph_lookalike"},
+    {"executable_attachment", "unusual_attachment_type", "suspicious_attachment_type"},
+    {"urgency_threat_combo", "threat_keyword"},
+]
+
+
+def _score(hits: Dict[str, int]) -> int:
+    remaining = dict(hits)
+    total = 0
+    for group in _SCORE_GROUPS:
+        weights = [remaining.pop(i) for i in group if i in remaining]
+        total += max(weights, default=0)
+    return min(total + sum(remaining.values()), 100)
+
+
 def _risk_level(score: int) -> str:
     if score >= 80:
         return "Critical"
@@ -687,7 +729,6 @@ def analyze_email(file_path: Optional[str] = None, raw_text: Optional[str] = Non
 
     findings: List[dict] = []
     category_tally = {"Critical": 0, "High": 0, "Medium": 0, "Low": 0}
-    total_score = 0
 
     for id_name, func in _CHECKS:
         hit, evidence = func(parsed)
@@ -695,8 +736,6 @@ def analyze_email(file_path: Optional[str] = None, raw_text: Optional[str] = Non
         category = info["category"]
         weight = info["weight"]
         category_tally[category] += 1
-        if hit:
-            total_score += weight
         findings.append({
             "id": id_name,
             "name": info["name"],
@@ -707,7 +746,7 @@ def analyze_email(file_path: Optional[str] = None, raw_text: Optional[str] = Non
             "evidence": evidence,
         })
 
-    total_score = min(total_score, 100)
+    total_score = _score({f["id"]: f["weight"] for f in findings if f["hit"]})
 
     hit_findings = [f for f in findings if f["hit"]]
     summary = {

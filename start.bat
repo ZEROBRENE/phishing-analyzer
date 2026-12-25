@@ -18,7 +18,7 @@ if not exist backend\.env (
 )
 
 echo Starting backend on http://localhost:8000 ...
-start "Phishing-Backend" cmd /k "cd /d %~dp0backend && %~dp0backend\.venv\Scripts\python.exe -m uvicorn main:app --reload --host 0.0.0.0 --port 8000"
+start "Phishing-Backend" cmd /k "cd /d %~dp0backend && %~dp0backend\.venv\Scripts\python.exe -m uvicorn main:app --reload --host 127.0.0.1 --port 8000"
 
 REM Frontend
 if not exist frontend\node_modules (

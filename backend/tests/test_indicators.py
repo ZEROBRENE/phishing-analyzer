@@ -10,12 +10,7 @@ from scorer import (
     check_lookalike_domain, check_urgency_threat_combo, check_shortened_url,
     check_hidden_text, check_single_urgency, check_double_extension,
     check_threat_keyword, check_spf, check_dkim, check_dmarc,
-    check_all_auth_fail, check_display_name_spoof, check_anchor_url_mismatch,
-    check_excessive_subdomains, check_punycode_homoglyph, check_excessive_links,
-    check_iframe_present, check_excessive_exclamation, check_mismatched_greeting,
-    check_archive_with_executable, check_unusual_attachment_type,
-    check_missing_from_header, check_missing_reply_to, check_html_heavy,
-    check_credential_harvest_path, check_suspicious_tld,
+    check_all_auth_fail, check_display_name_spoof,
 )
 
 

@@ -1,18 +1,24 @@
 from fastapi import FastAPI, UploadFile, File, Form, HTTPException, Body
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, FileResponse
+from starlette.background import BackgroundTask
 from typing import Optional, Dict, Any
 import os
 
-from parser import parse_email_input
-from scorer import analyze_email
+from scorer import analyze_email, INDICATOR_REGISTRY
 from reporter import generate_pdf_report
 
 app = FastAPI(title="Phishing Email Analyzer", version="0.1.0")
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://localhost:3000", "http://127.0.0.1:3000"],
+    allow_origins=[
+        o.strip()
+        for o in os.getenv(
+            "ALLOWED_ORIGINS", "http://localhost:3000,http://127.0.0.1:3000"
+        ).split(",")
+        if o.strip()
+    ],
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -28,7 +34,6 @@ async def health():
 @app.get("/api/indicators")
 async def indicators():
     """Return the full list of scoring indicators with descriptions."""
-    from .scorer import INDICATOR_REGISTRY
     return {
         "indicators": [
             {
@@ -119,7 +124,8 @@ async def export_pdf(data: Dict[str, Any] = Body(...)):
         return FileResponse(
             pdf_path,
             media_type="application/pdf",
-            filename="phishing_report.pdf"
+            filename="phishing_report.pdf",
+            background=BackgroundTask(os.unlink, pdf_path),
         )
     except Exception as e:
         if os.path.exists(pdf_path):
@@ -129,4 +135,4 @@ async def export_pdf(data: Dict[str, Any] = Body(...)):
 
 if __name__ == "__main__":
     import uvicorn
-    uvicorn.run(app, host="0.0.0.0", port=8000)
+    uvicorn.run(app, host="127.0.0.1", port=8000)

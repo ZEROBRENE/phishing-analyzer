@@ -137,7 +137,19 @@ def parse_eml_file(file_path: str) -> Dict[str, Any]:
     """Parse an .eml file and extract headers, body, links, attachments."""
     with open(file_path, "rb") as f:
         msg = BytesParser(policy=policy.default).parse(f)
+    return _parse_message(msg)
 
+
+def _decode(payload: Optional[bytes], charset: Optional[str]) -> str:
+    if not payload:
+        return ""
+    try:
+        return payload.decode(charset or "utf-8", errors="replace")
+    except LookupError:
+        return payload.decode("utf-8", errors="replace")
+
+
+def _parse_message(msg) -> Dict[str, Any]:
     headers = _lower_headers(msg)
     plain_body = ""
     html_body = ""
@@ -148,7 +160,7 @@ def parse_eml_file(file_path: str) -> Dict[str, Any]:
             content_type = part.get_content_type()
             disposition = (part.get("Content-Disposition") or "").lower()
             payload = part.get_payload(decode=True)
-            text = payload.decode("utf-8", errors="replace") if payload else ""
+            text = _decode(payload, part.get_content_charset())
             is_attachment = "attachment" in disposition or part.get_content_disposition() == "attachment"
 
             if content_type == "text/plain" and not is_attachment:
@@ -168,7 +180,7 @@ def parse_eml_file(file_path: str) -> Dict[str, Any]:
     else:
         content_type = msg.get_content_type()
         payload = msg.get_payload(decode=True)
-        text = payload.decode("utf-8", errors="replace") if payload else ""
+        text = _decode(payload, msg.get_content_charset())
         if content_type == "text/html":
             html_body = text
         else:
@@ -183,7 +195,7 @@ def parse_eml_file(file_path: str) -> Dict[str, Any]:
         "body": plain_body or html_body,
         "html_body": html_body,
         "plain_body": plain_body,
-        "subject": msg.get("subject", "") or "",
+        "subject": headers.get("subject", ""),
         "from": headers.get("from", "") or "",
         "to": headers.get("to", "") or "",
         "date": headers.get("date", "") or "",
@@ -196,54 +208,17 @@ def parse_eml_file(file_path: str) -> Dict[str, Any]:
 
 
 def parse_raw_text(raw_text: str) -> Dict[str, Any]:
-    """Parse raw email text string (headers, blank line, body)."""
-    parts = raw_text.split("\n\n", 1)
-    headers_text = parts[0]
-    body_text = parts[1] if len(parts) > 1 else ""
+    """Parse pasted email source (headers, blank line, body).
 
-    headers: Dict[str, str] = {}
-    subject = from_ = to = date = reply_to = return_path = ""
-    for line in headers_text.split("\n"):
-        if ":" not in line:
-            continue
-        key, value = line.split(":", 1)
-        key = key.strip()
-        value = value.strip()
-        headers[key.lower()] = value
-        kl = key.lower()
-        if kl == "subject":
-            subject = value
-        elif kl == "from":
-            from_ = value
-        elif kl == "to":
-            to = value
-        elif kl == "date":
-            date = value
-        elif kl == "reply-to":
-            reply_to = value
-        elif kl == "return-path":
-            return_path = value
-
-    auth_results = _parse_auth_results(headers)
-    plain_body = body_text
-    links = _extract_urls("", body_text)
-
-    return {
-        "headers": headers,
-        "auth_results": auth_results,
-        "body": body_text,
-        "html_body": "",
-        "plain_body": plain_body,
-        "subject": subject,
-        "from": from_,
-        "to": to,
-        "date": date,
-        "reply_to": reply_to,
-        "return_path": return_path,
-        "received": [],
-        "links": links,
-        "attachments": [],
-    }
+    Goes through the same parser as .eml files, so CRLF line endings (which
+    browsers send), folded headers and MIME parts are all handled.
+    """
+    text = raw_text.replace("\r\n", "\n").replace("\r", "\n").lstrip("\ufeff\n ")
+    first_line = text.split("\n", 1)[0]
+    if not re.match(r"[!-9;-~]+:", first_line):
+        text = "\n" + text  # no headers at all: treat everything as body
+    msg = email.message_from_bytes(text.encode("utf-8"), policy=policy.default)
+    return _parse_message(msg)
 
 
 def parse_msg_file(file_path: str) -> Dict[str, Any]:
@@ -256,6 +231,8 @@ def parse_msg_file(file_path: str) -> Dict[str, Any]:
     msg = extract_msg.Message(file_path)
     try:
         headers: Dict[str, str] = {}
+        if getattr(msg, "header", None) is not None:
+            headers = _lower_headers(msg.header)
         if msg.subject:
             headers["subject"] = msg.subject
         if msg.sender:
@@ -263,12 +240,14 @@ def parse_msg_file(file_path: str) -> Dict[str, Any]:
         if msg.to:
             headers["to"] = msg.to
         if msg.date:
-            headers["date"] = msg.date
+            headers["date"] = str(msg.date)
         if getattr(msg, "reply_to", None):
             headers["reply-to"] = msg.reply_to
 
         body = msg.body or ""
         html_body = msg.htmlBody or ""
+        if isinstance(html_body, bytes):
+            html_body = html_body.decode("utf-8", errors="replace")
         auth_results = _parse_auth_results(headers)
         links = _extract_urls(html_body, body)
 
@@ -281,7 +260,7 @@ def parse_msg_file(file_path: str) -> Dict[str, Any]:
                     "filename": filename,
                     "extension": ext,
                     "content_type": getattr(attachment, "mimeType", "application/octet-stream") or "application/octet-stream",
-                    "size": attachment.fileSize if hasattr(attachment, "fileSize") else 0,
+                    "size": len(attachment.data) if isinstance(attachment.data, bytes) else 0,
                 })
 
         return {
@@ -293,8 +272,8 @@ def parse_msg_file(file_path: str) -> Dict[str, Any]:
             "subject": msg.subject or "",
             "from": msg.sender or "",
             "to": msg.to or "",
-            "date": msg.date or "",
-            "reply_to": getattr(msg, "reply_to", "") or "",
+            "date": str(msg.date or ""),
+            "reply_to": headers.get("reply-to", ""),
             "return_path": headers.get("return-path", "") or "",
             "received": [],
             "links": links,
@@ -319,8 +298,9 @@ def parse_email_input(file_path: Optional[str] = None, raw_text: Optional[str] =
             return parse_eml_file(file_path)
         elif ext == ".msg":
             return parse_msg_file(file_path)
-        elif ext == ".txt" and raw_text:
-            return parse_raw_text(raw_text)
+        elif ext == ".txt":
+            with open(file_path, "r", encoding="utf-8", errors="replace") as f:
+                return parse_raw_text(f.read())
         else:
             raise ValueError(f"Unsupported file type: {ext}")
     elif raw_text is not None:
