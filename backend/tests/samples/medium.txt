@@ -1,0 +1,14 @@
+Subject: Your invoice #INV-20481 is ready
+
+Hi,
+
+Please find your invoice for the recent order attached as a PDF.
+
+Review and confirm the payment details here:
+https://billing.example-portal[.]net/invoice/20481
+
+If you did not expect this invoice, please disregard this email.
+
+Thanks,
+Accounts Team
+support@example-portal[.]net

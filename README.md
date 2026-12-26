@@ -6,7 +6,7 @@ A full-stack phishing email analyzer that scores emails for phishing risk using 
 
 ## Features
 
-- **30+ phishing indicators** — sender reputation, URL analysis, urgency language, brand impersonation, attachments, header anomalies, and more.
+- **40+ phishing indicators** — sender reputation, URL analysis, urgency language, brand impersonation, attachments, header anomalies, and more.
 - **Multi-format input** — upload `.eml`/`.msg` files or paste raw email text.
 - **0–100 risk score** with Critical / High / Medium / Low categories.
 - **PDF report generation** via fpdf2 for sharing findings.
@@ -37,10 +37,10 @@ phishing-analyzer/
 
 ### One-click (Windows)
 
-Double-click `start.bat` (or run it from a terminal). It creates the Python venv, installs backend + frontend dependencies, copies `.env.example` to `.env`, and launches both servers in separate windows:
+1. Install [Python 3.11+](https://python.org) (tick **Add to PATH**) and [Node.js 20.9+](https://nodejs.org).
+2. Download the project and double-click `start.bat`.
 
-- Backend: http://localhost:8000 (Swagger docs at `/docs`)
-- Frontend: http://localhost:3000
+It installs the backend and frontend packages, starts both servers and opens http://localhost:3000 in your browser. The first run needs internet and takes a few minutes. Close the two server windows to stop the app.
 
 ### Backend (manual)
 
@@ -49,8 +49,7 @@ cd backend
 python -m venv .venv
 # Windows: .venv\Scripts\activate
 source .venv/bin/activate
-pip install -r requirements.txt 2>/dev/null || \
-  pip install fastapi uvicorn python-magic extract-msg fpdf2 tldextract pytest pytest-cov
+pip install -r requirements.txt pytest httpx
 cp .env.example .env   # edit ALLOWED_ORIGINS as needed
 uvicorn main:app --reload --host 0.0.0.0 --port 8000
 ```
@@ -65,7 +64,20 @@ npm install
 npm run dev
 ```
 
-Frontend runs at http://localhost:3000 and proxies to the backend.
+Frontend runs at http://localhost:3000 and calls the backend on port 8000, so keep both running.
+
+## Scoring
+
+| Score | Risk level |
+|-------|------------|
+| 80-100 | Critical |
+| 60-79 | High |
+| 25-59 | Medium |
+| 0-24 | Low |
+
+Overlapping signals count once. Strong combinations (credential lure, payment request, executive gift-card scam) set a minimum score. Defanged links such as `example[.]com` are read as normal links. Sample emails are in `backend/tests/samples/`.
+
+These are rules, not a guarantee: a low score does not prove an email is safe.
 
 ## API
 

@@ -1,0 +1,21 @@
+Subject: URGENT: Your account will be Deactivated in 24 Hours ⚠️
+
+Dear Customer,
+
+We have detected unusual activity on your account.
+Verify your identity immediately or your account will be PERMANENTLY CLOSED.
+
+Click here to verify: http://secure-login.verify-account-secure[.]com/auth
+
+Failure to act within 24 hours will result in loss of all data.
+
+Do not share this message with anyone.
+
+Thank you,
+Security Team
+No-reply: admin@verify-account-secure[.]com
+This is an automated message, please do not reply.
+
+---
+This message was sent to you because you are a registered user.
+Unsubscribe | Privacy Policy

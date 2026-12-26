@@ -74,7 +74,7 @@ LOOKALIKE_SWAPS = {
 }
 
 URGENCY_KW = ["urgent", "immediately", "act now", "hurry", "asap",
-              "expires today", "within 24 hours", "24h", "deactivated", "final notice"]
+              "expires today", "within 24 hours", "in 24 hours", "24h", "deactivated", "final notice"]
 
 THREAT_KW = ["suspended", "locked", "verify within 24h", "expire", "terminate",
              "fraud", "unauthorized", "breach", "compromised", "unusual activity",
@@ -118,7 +118,8 @@ EXECUTIVE_TITLES = ["ceo", "cfo", "coo", "president", "director", "chairman"]
 CREDENTIAL_KW = ["password", "verify your account", "update your payment",
                  "credit card", "ssn", "social security", "bank account",
                  "login credentials", "sign in to confirm", "confirm your identity",
-                 "confirm your email", "validate your account"]
+                 "confirm your email", "validate your account", "verify your identity",
+                 "click here to verify"]
 GREETING_KW = ["dear customer", "dear user", "dear account holder",
                "dear valued customer", "dear sir/madam", "dear client",
                "hello customer", "dear member"]
@@ -506,7 +507,12 @@ def check_credential_lure(parsed: Dict[str, Any]):
     text = _text_of(parsed)
     asks = [kw for kw in CREDENTIAL_KW if kw != "password" and _has_kw(kw, text)]
     threat = [kw for kw in THREAT_KW if _has_kw(kw, text)]
+    threat_hit, threat_evidence = check_account_threat(parsed)
+    if threat_hit:
+        threat.append(threat_evidence)
     link_hit, link = check_credential_harvest_path(parsed)
+    if not link_hit:
+        link_hit, link = check_deceptive_domain(parsed)
     if asks and threat and link_hit:
         return True, f"Asks to '{asks[0]}' under threat ('{threat[0]}'). {link}"
     return False, ""
@@ -521,6 +527,55 @@ def check_payment_scam(parsed: Dict[str, Any]):
                 if _has_kw(kw, text)]
     if title and money and pressure:
         return True, f"'{title[0]}' asks for '{money[0]}' ({pressure[0]})"
+    return False, ""
+
+
+LURE_WORDS = {"secure", "security", "login", "signin", "verify", "verification",
+              "account", "accounts", "update", "confirm", "auth", "support"}
+
+
+def check_deceptive_domain(parsed: Dict[str, Any]):
+    """Domain stitched together from trust words, e.g. verify-account-secure.com."""
+    hosts = [urlparse(u).hostname or "" for u in parsed.get("links", [])]
+    hosts.append(_domain_from_email(parsed.get("from", "")))
+    for host in hosts:
+        words = set(_sld(host).split("-")) if host else set()
+        if len(words & LURE_WORDS) >= 2:
+            return True, f"Domain built from trust words: {host}"
+    return False, ""
+
+
+def check_account_threat(parsed: Dict[str, Any]):
+    text = f"{parsed.get('subject', '')} {_text_of(parsed)}".lower()
+    m = re.search(r"account\b[^.!?\n]{0,40}?\b(?:will be|has been|is being)\s+(?:permanently\s+)?"
+                  r"(?:deactivated|closed|suspended|locked|terminated|deleted|disabled)", text)
+    return (True, f"Threatens the account: '{m.group(0)}'") if m else (False, "")
+
+
+def check_insecure_link(parsed: Dict[str, Any]):
+    for link in parsed.get("links", []):
+        if link.lower().startswith("http://"):
+            return True, f"Unencrypted link: {link}"
+    return False, ""
+
+
+def check_generic_greeting(parsed: Dict[str, Any]):
+    text = _text_of(parsed)
+    for greeting in GREETING_KW:
+        if greeting in text:
+            return True, f"Generic greeting: '{greeting}'"
+    return False, ""
+
+
+def check_payment_link(parsed: Dict[str, Any]):
+    """Asks to confirm payment details through a link, on unverified mail."""
+    ar = parsed.get("auth_results", {})
+    if all(ar.get(k) == "pass" for k in ("spf", "dkim", "dmarc")):
+        return False, ""
+    m = re.search(r"\b(?:confirm|verify|update|validate)\b[^.!?\n]{0,30}?"
+                  r"\b(?:payment|billing|bank|card)\b", _text_of(parsed))
+    if m and parsed.get("links"):
+        return True, f"'{m.group(0)}' through a link: {parsed['links'][0]}"
     return False, ""
 
 
@@ -597,6 +652,16 @@ def check_url_with_at_symbol(parsed):
     return False, ""
 
 INDICATOR_REGISTRY = {
+    "deceptive_domain": {"name": "Deceptive Domain", "category": "High", "weight": 20,
+                         "description": "Domain stitched together from words like secure, verify, login"},
+    "account_threat": {"name": "Account Closure Threat", "category": "High", "weight": 15,
+                       "description": "Says your account will be closed, locked or deactivated"},
+    "payment_link": {"name": "Payment Details Request", "category": "High", "weight": 25,
+                     "description": "Asks you to confirm payment details through a link"},
+    "insecure_link": {"name": "Unencrypted Link", "category": "Medium", "weight": 8,
+                      "description": "Link uses http instead of https"},
+    "generic_greeting": {"name": "Generic Greeting", "category": "Low", "weight": 5,
+                         "description": "Does not address you by name"},
     "credential_lure": {"name": "Credential Theft Lure", "category": "High", "weight": 25,
                         "description": "Threatens the account and asks you to sign in through a link"},
     "payment_scam": {"name": "Executive Payment Scam", "category": "High", "weight": 25,
@@ -674,6 +739,11 @@ INDICATOR_REGISTRY = {
 }
 
 _CHECKS = [
+    ("deceptive_domain", check_deceptive_domain),
+    ("account_threat", check_account_threat),
+    ("payment_link", check_payment_link),
+    ("insecure_link", check_insecure_link),
+    ("generic_greeting", check_generic_greeting),
     ("credential_lure", check_credential_lure),
     ("payment_scam", check_payment_scam),
     ("spf_missing", check_spf),
@@ -733,6 +803,11 @@ def _score(hits: Dict[str, int]) -> int:
     # either of these is a clear scam on its own: never rate it below High
     if "credential_lure" in hits or "payment_scam" in hits:
         total = max(total, 60)
+    # a credential lure pointing at a look-alike domain is textbook phishing
+    if "credential_lure" in hits and "deceptive_domain" in hits:
+        total = max(total, 92)
+    if "payment_link" in hits:
+        total = max(total, 55)
     return min(total, 100)
 
 

@@ -207,13 +207,19 @@ def _parse_message(msg) -> Dict[str, Any]:
     }
 
 
+def _refang(text: str) -> str:
+    """Undo 'defanged' links (hxxp, [.]) so they are analyzed like real ones."""
+    text = re.sub(r"\[\.\]|\(\.\)|\[dot\]", ".", text, flags=re.IGNORECASE)
+    return re.sub(r"\bhxxp(s?)://", r"http\1://", text, flags=re.IGNORECASE)
+
+
 def parse_raw_text(raw_text: str) -> Dict[str, Any]:
     """Parse pasted email source (headers, blank line, body).
 
     Goes through the same parser as .eml files, so CRLF line endings (which
     browsers send), folded headers and MIME parts are all handled.
     """
-    text = raw_text.replace("\r\n", "\n").replace("\r", "\n").lstrip("\ufeff\n ")
+    text = _refang(raw_text).replace("\r\n", "\n").replace("\r", "\n").lstrip("\ufeff\n ")
     first_line = text.split("\n", 1)[0]
     if not re.match(r"[!-9;-~]+:", first_line):
         text = "\n" + text  # no headers at all: treat everything as body

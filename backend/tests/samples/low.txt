@@ -1,0 +1,21 @@
+Subject: Your order #58231 has shipped
+
+Hi Sarah,
+
+Great news — your order #58231 shipped today and is on its way.
+
+Track your delivery:
+https://shop.example.com/orders/58231/track
+
+Order summary:
+- 1x Wireless Mouse — $24.99
+- 1x USB-C Cable — $9.99
+Total: $34.98
+
+Delivery expected in 2-3 business days.
+
+Questions? Reply to this email or visit help.example.com/support.
+
+Thanks,
+The Example Shop Team
+support@example.com

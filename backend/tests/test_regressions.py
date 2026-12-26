@@ -1,3 +1,6 @@
+import os
+
+import pytest
 from fastapi.testclient import TestClient
 
 from main import app
@@ -52,3 +55,13 @@ def test_phish_without_auth_headers_is_high():
 def test_gift_card_scam_is_high():
     assert _level("boss@gmail-office.com", "Quick favour",
                   "I am the CEO. Buy gift cards urgently and keep it confidential.") == "High"
+
+
+@pytest.mark.parametrize("name, low, high", [("high", 90, 100), ("medium", 50, 60), ("low", 0, 15)])
+def test_sample_emails(name, low, high):
+    path = os.path.join(os.path.dirname(__file__), "samples", name + ".txt")
+    with open(path, encoding="utf-8") as f:
+        # browsers submit textareas with CRLF line endings
+        data = {"raw_text": f.read().replace("\n", "\r\n")}
+    score = client.post("/api/analyze", data=data).json()["score"]
+    assert low <= score <= high
