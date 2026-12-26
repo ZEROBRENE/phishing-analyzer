@@ -29,3 +29,26 @@ def test_pdf_with_unicode():
 def test_txt_upload():
     res = client.post("/api/analyze", files={"file": ("mail.txt", MAIL)})
     assert res.status_code == 200
+
+
+def _level(sender, subject, body, auth=True):
+    head = f"From: {sender}\nSubject: {subject}\n"
+    if auth:
+        head += "Authentication-Results: x; spf=pass; dkim=pass; dmarc=pass\n"
+    return analyze_email(raw_text=head + "\n" + body)["risk_level"]
+
+
+def test_real_password_reset_is_low():
+    assert _level("GitHub <noreply@github.com>", "Reset your password",
+                  "https://github.com/password_reset/abc This link expires in 24 hours.") == "Low"
+
+
+def test_phish_without_auth_headers_is_high():
+    assert _level("alerts@secure-notice.com", "Verify your account",
+                  "Your account is locked. Verify your account: https://secure-notice.com/verify",
+                  auth=False) == "High"
+
+
+def test_gift_card_scam_is_high():
+    assert _level("boss@gmail-office.com", "Quick favour",
+                  "I am the CEO. Buy gift cards urgently and keep it confidential.") == "High"

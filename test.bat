@@ -16,9 +16,9 @@ cd ..
 echo.
 echo Running frontend lint + build...
 cd frontend
-if not exist node_modules npm install
-npm run lint
-npm run build
+if not exist node_modules\.bin\next.cmd call npm install
+call npm run lint
+call npm run build
 cd ..
 
 echo.

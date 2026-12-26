@@ -74,8 +74,7 @@ LOOKALIKE_SWAPS = {
 }
 
 URGENCY_KW = ["urgent", "immediately", "act now", "hurry", "asap",
-              "expires today", "within 24 hours", "24h", "suspended", "locked",
-              "deactivated", "expire", "terminate", "final notice"]
+              "expires today", "within 24 hours", "24h", "deactivated", "final notice"]
 
 THREAT_KW = ["suspended", "locked", "verify within 24h", "expire", "terminate",
              "fraud", "unauthorized", "breach", "compromised", "unusual activity",
@@ -357,7 +356,7 @@ def check_credential_harvest_path(parsed: Dict[str, Any]):
     for link in parsed.get("links", []):
         try:
             path = (urlparse(link).path or "").lower()
-            if any(p in path for p in HARVEST_PATHS):
+            if any(re.search(re.escape(p) + r"(?![a-z0-9_])", path) for p in HARVEST_PATHS):
                 return True, f"Credential-harvesting path in URL: {link}"
         except Exception:
             continue
@@ -390,7 +389,7 @@ def check_excessive_subdomains(parsed: Dict[str, Any], threshold: int = 3):
         try:
             host = urlparse(link).hostname or ""
             dots = host.count(".")
-            if dots >= threshold:
+            if dots >= threshold and not _is_ip_address(host):
                 return True, f"Excessive subdomains in URL: {link}"
         except Exception:
             continue
@@ -499,6 +498,32 @@ def check_html_heavy(parsed: Dict[str, Any]):
     return False, ""
 
 
+def check_credential_lure(parsed: Dict[str, Any]):
+    """Account threat + request for credentials + login link, on unverified mail."""
+    ar = parsed.get("auth_results", {})
+    if all(ar.get(k) == "pass" for k in ("spf", "dkim", "dmarc")):
+        return False, ""
+    text = _text_of(parsed)
+    asks = [kw for kw in CREDENTIAL_KW if kw != "password" and _has_kw(kw, text)]
+    threat = [kw for kw in THREAT_KW if _has_kw(kw, text)]
+    link_hit, link = check_credential_harvest_path(parsed)
+    if asks and threat and link_hit:
+        return True, f"Asks to '{asks[0]}' under threat ('{threat[0]}'). {link}"
+    return False, ""
+
+
+def check_payment_scam(parsed: Dict[str, Any]):
+    """Executive claim + gift card / wire request + pressure or secrecy."""
+    text = f"{parsed.get('from', '')} {parsed.get('subject', '')} {_text_of(parsed)}".lower()
+    title = [t for t in EXECUTIVE_TITLES if _has_kw(t, text)]
+    money = [kw for kw in ("gift card", "wire transfer", "change bank details") if _has_kw(kw, text)]
+    pressure = [kw for kw in ("urgent", "urgently", "immediately", "confidential", "do not share")
+                if _has_kw(kw, text)]
+    if title and money and pressure:
+        return True, f"'{title[0]}' asks for '{money[0]}' ({pressure[0]})"
+    return False, ""
+
+
 # ── Registry ────────────────────────────────────────────────────────
 
 
@@ -572,6 +597,10 @@ def check_url_with_at_symbol(parsed):
     return False, ""
 
 INDICATOR_REGISTRY = {
+    "credential_lure": {"name": "Credential Theft Lure", "category": "High", "weight": 25,
+                        "description": "Threatens the account and asks you to sign in through a link"},
+    "payment_scam": {"name": "Executive Payment Scam", "category": "High", "weight": 25,
+                     "description": "Claimed executive asks for gift cards or a transfer under pressure"},
     "spf_missing": {"name": "SPF Missing/Fail", "category": "Critical", "weight": 25,
                     "description": "SPF missing or failing in Authentication-Results"},
     "dkim_missing": {"name": "DKIM Missing/Fail", "category": "Critical", "weight": 25,
@@ -628,7 +657,7 @@ INDICATOR_REGISTRY = {
                                 "description": "Attachment has an executable/unsual extension"},
     "missing_from_header": {"name": "Missing From Header", "category": "Low", "weight": 3,
                             "description": "Email is missing a From header"},
-    "missing_reply_to": {"name": "Missing Reply-To", "category": "Low", "weight": 3,
+    "missing_reply_to": {"name": "Missing Reply-To", "category": "Low", "weight": 0,
                          "description": "Email is missing a Reply-To header"},
     "homoglyph_lookalike": {"name": "Homoglyph/Lookalike Brand Domain", "category": "High", "weight": 15,
                             "description": "Sender domain uses homoglyphs to mimic a brand"},
@@ -645,6 +674,8 @@ INDICATOR_REGISTRY = {
 }
 
 _CHECKS = [
+    ("credential_lure", check_credential_lure),
+    ("payment_scam", check_payment_scam),
     ("spf_missing", check_spf),
     ("dkim_missing", check_dkim),
     ("dmarc_missing", check_dmarc),
@@ -698,7 +729,11 @@ def _score(hits: Dict[str, int]) -> int:
     for group in _SCORE_GROUPS:
         weights = [remaining.pop(i) for i in group if i in remaining]
         total += max(weights, default=0)
-    return min(total + sum(remaining.values()), 100)
+    total += sum(remaining.values())
+    # either of these is a clear scam on its own: never rate it below High
+    if "credential_lure" in hits or "payment_scam" in hits:
+        total = max(total, 60)
+    return min(total, 100)
 
 
 def _risk_level(score: int) -> str:

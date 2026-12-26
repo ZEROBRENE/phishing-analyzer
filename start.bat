@@ -21,9 +21,16 @@ echo Starting backend on http://localhost:8000 ...
 start "Phishing-Backend" cmd /k "cd /d %~dp0backend && %~dp0backend\.venv\Scripts\python.exe -m uvicorn main:app --reload --host 127.0.0.1 --port 8000"
 
 REM Frontend
-if not exist frontend\node_modules (
+if not exist frontend\node_modules\.bin\next.cmd (
   echo Installing frontend dependencies...
-  cd frontend && npm install && cd ..
+  pushd frontend
+  call npm install
+  popd
+)
+if not exist frontend\node_modules\.bin\next.cmd (
+  echo Frontend install failed. Check that Node.js 20.9+ is installed and read the npm error above.
+  pause
+  exit /b 1
 )
 
 echo Starting frontend on http://localhost:3000 ...
